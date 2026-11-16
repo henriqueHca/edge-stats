@@ -20,7 +20,9 @@ export interface HalfDayEntry {
   date: string;
   name: string;
   /** Early close, exchange-local wall clock (HH:MM). */
-  close: string;
+  close?: string;
+  /** Late open, exchange-local wall clock (HH:MM) — e.g. B3 on Ash Wednesday. */
+  open?: string;
 }
 
 export interface HolidayCalendar {

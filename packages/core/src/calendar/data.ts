@@ -15,11 +15,16 @@ export const holidayCalendarSchema = z.object({
   coverage: z.object({ from: z.string().regex(ISO_DATE), to: z.string().regex(ISO_DATE) }),
   holidays: z.array(z.object({ date: z.string().regex(ISO_DATE), name: z.string() })),
   halfDays: z.array(
-    z.object({
-      date: z.string().regex(ISO_DATE),
-      name: z.string(),
-      close: z.string().regex(HHMM),
-    }),
+    z
+      .object({
+        date: z.string().regex(ISO_DATE),
+        name: z.string(),
+        close: z.string().regex(HHMM).optional(),
+        open: z.string().regex(HHMM).optional(),
+      })
+      .refine((h) => h.close !== undefined || h.open !== undefined, {
+        message: "a half day needs an early `close`, a late `open`, or both",
+      }),
   ),
 });
 

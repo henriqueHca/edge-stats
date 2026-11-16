@@ -16,12 +16,15 @@ export const sessionDefSchema = z.object({
 });
 export type SessionDef = z.infer<typeof sessionDefSchema>;
 
+export const exchangeSchema = z.enum(["NYSE", "CME", "B3", "CRYPTO", "FX"]);
+export type Exchange = z.infer<typeof exchangeSchema>;
+
 export const symbolConfigSchema = z.object({
   symbol: z.string().min(1),
   adapter: z.string().min(1),
   assetClass: z.enum(["equity", "future", "crypto", "forex"]),
   /** Which holiday/session calendar to use. Defaults by asset class. */
-  exchange: z.enum(["NYSE", "CME", "CRYPTO", "FX"]).optional(),
+  exchange: exchangeSchema.optional(),
   /** The session queries run against unless told otherwise. */
   defaultSession: z.string().optional(),
   /** Extra or overriding session windows, keyed by session name. */
@@ -84,7 +87,7 @@ export function defaultSessionKey(symbol: SymbolConfig): string {
   }
 }
 
-export function defaultExchange(symbol: SymbolConfig): "NYSE" | "CME" | "CRYPTO" | "FX" {
+export function defaultExchange(symbol: SymbolConfig): Exchange {
   if (symbol.exchange) return symbol.exchange;
   switch (symbol.assetClass) {
     case "equity":

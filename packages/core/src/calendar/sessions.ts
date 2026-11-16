@@ -9,7 +9,8 @@
     18:00 → 17:00 ET) open on the calendar day before their trade date —
     Monday's Globex session starts Sunday evening.
   - Half days truncate the session end to the exchange's published early
-    close for that date.
+    close for that date, and/or push the session start to a published late
+    open (B3 on Ash Wednesday).
   - Holidays remove the trade date entirely. The engine takes no position
     on partial holiday sessions; if an exchange trades a shortened schedule
     it belongs in the half-day list.
@@ -30,6 +31,10 @@ export function builtinSessionDefs(symbol: SymbolConfig): Record<string, Session
       return {
         rth: { start: "09:30", end: "16:00", tz: "America/New_York", overnight: false },
         globex: { start: "18:00", end: "17:00", tz: "America/New_York", overnight: true },
+      };
+    case "B3":
+      return {
+        rth: { start: "09:00", end: "18:30", tz: "America/Sao_Paulo", overnight: false },
       };
     case "CRYPTO":
       return {
@@ -101,13 +106,17 @@ export function resolveSessions(opts: ResolveSessionsOptions): SessionWindow[] {
 
     const startDate = def.overnight ? cursor.minus({ days: 1 }).toISODate() : tradeDate;
     if (startDate === null) continue;
-    const startMs = zonedMs(startDate, def.start, def.tz);
+    let startMs = zonedMs(startDate, def.start, def.tz);
     let endMs = zonedMs(tradeDate, def.end, def.tz);
 
     const half = halfDayByDate.get(tradeDate);
-    if (half) {
+    if (half?.close !== undefined) {
       const earlyMs = zonedMs(tradeDate, half.close, def.tz);
       if (earlyMs < endMs) endMs = earlyMs;
+    }
+    if (half?.open !== undefined) {
+      const lateMs = zonedMs(tradeDate, half.open, def.tz);
+      if (lateMs > startMs) startMs = lateMs;
     }
 
     if (endMs <= startMs) continue;
