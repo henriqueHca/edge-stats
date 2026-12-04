@@ -84,7 +84,13 @@ history of the mini index read as one symbol. `--map FROM=TO` overrides it.
   date.
 - With bars in the store, **MAE / MFE** (most points against / in favour,
   per contract) are measured over every bar overlapping the trade: an upper
-  bound at bar resolution.
+  bound at bar resolution. When the trade was executed in a dated contract
+  (`WINZ26`) and the bars carry contracts, only that contract's bars count,
+  so a roll week never measures a trade against the other contract. For
+  B3, bring the bars from Profit with `edgestats bars import` or
+  **Importar barras (Profit)** (see [data-sources.md](data-sources.md#profit--b3-bars-from-your-profit-charts));
+  the import reports how many trades the bars cover and which days are
+  missing.
 - A planned stop in points on a trade's note gives its result in **R**.
 
 ## Statistics

@@ -38,6 +38,7 @@ import {
 } from "@luxalgo/edge-stats";
 import { z } from "zod";
 import type { CliContext } from "../context";
+import { importBarFiles } from "./bars";
 import { packagedDataRoot } from "../context";
 
 const queryBodySchema = z.object({
@@ -87,6 +88,18 @@ const journalImportSchema = z.object({
   decimal: z.enum([",", "."]).optional(),
   timeZone: z.string().optional(),
   monthFirst: z.boolean().optional(),
+});
+
+const barsImportSchema = z.object({
+  files: z
+    .array(
+      z.object({
+        name: z.string().max(200),
+        base64: z.string().min(1).max(60_000_000),
+      }),
+    )
+    .min(1)
+    .max(20),
 });
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -272,6 +285,15 @@ export function buildApp(ctx: CliContext): Hono {
       multipliers,
       taggedDays,
     });
+  });
+
+  app.post("/api/bars/import", async (c) => {
+    const body = barsImportSchema.parse(await c.req.json());
+    const result = await importBarFiles(
+      ctx,
+      body.files.map((f) => ({ name: f.name, bytes: Buffer.from(f.base64, "base64") })),
+    );
+    return c.json(result, result.files.length === 0 ? 400 : 200);
   });
 
   // Static dashboard build, when present.

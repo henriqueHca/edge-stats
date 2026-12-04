@@ -8,6 +8,15 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- `profit` adapter and `edgestats bars import`: intraday bars exported from
+  Profit (Nelogica) charts, one file per contract, become a B3 symbol per
+  root (WIN, WDO, BIT, …), rebuilt from `<dataDir>/imports/profit/` on each
+  sync, with contracts rolled by daily volume. The Journal page has an
+  **Importar barras (Profit)** upload (`POST /api/bars/import`) that reports
+  which trades the bars cover. Journal excursions and trade charts use only
+  bars of the contract a trade was executed in. Adapters can set
+  `rebuildOnSync` to re-read their source on every sync.
+
 - Trade journal: `edgestats journal import | list | stats | note | config`
   and a Journal dashboard page. Statement CSVs (per-execution or
   per-operation, Brazilian or English conventions) become flat-to-flat

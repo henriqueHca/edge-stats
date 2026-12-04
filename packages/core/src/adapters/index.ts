@@ -1,7 +1,7 @@
 /*
   Adapter registry. `csv` is the universal importer, `synthetic` the
   zero-key demo path, and the vendor adapters (binance, coinbase, alpaca,
-  databento, massive, lse, hyperliquid, dukascopy) each pull from one
+  databento, massive, lse, hyperliquid, dukascopy, profit) each pull from one
   data source with the same watermark discipline. One registration point:
   the CLI, sync, and docs all enumerate from this map. See
   docs/data-sources.md for coverage, cost models, and per-vendor config
@@ -17,6 +17,7 @@ import { dukascopyAdapter } from "./dukascopy";
 import { hyperliquidAdapter } from "./hyperliquid";
 import { lseAdapter } from "./lse";
 import { massiveAdapter } from "./massive";
+import { profitAdapter } from "./profit";
 import { syntheticAdapter } from "./synthetic";
 
 export * from "./types";
@@ -30,6 +31,7 @@ export { massiveAdapter } from "./massive";
 export { lseAdapter } from "./lse";
 export { hyperliquidAdapter } from "./hyperliquid";
 export { dukascopyAdapter, makeDukascopyAdapter } from "./dukascopy";
+export * from "./profit";
 
 const adapters = new Map<string, Adapter>([
   [csvAdapter.id, csvAdapter],
@@ -42,6 +44,7 @@ const adapters = new Map<string, Adapter>([
   [lseAdapter.id, lseAdapter],
   [hyperliquidAdapter.id, hyperliquidAdapter],
   [dukascopyAdapter.id, dukascopyAdapter],
+  [profitAdapter.id, profitAdapter],
 ]);
 
 export function registerAdapter(adapter: Adapter): void {

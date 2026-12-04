@@ -25,6 +25,7 @@ import {
 import { openContext } from "./context";
 import { runInit } from "./commands/init";
 import { runBench } from "./commands/bench";
+import { runBarsImport } from "./commands/bars";
 import { runTradesImport, runTradesStatus } from "./commands/trades";
 import {
   runJournalConfig,
@@ -345,6 +346,26 @@ function withJournalFilters(cmd: Command): Command {
     .option("--side <side>", "long or short")
     .option("--tag <tag>", "only trades carrying this tag");
 }
+
+const bars = program
+  .command("bars")
+  .description("bring in bars exported from your trading platform (Profit)");
+
+bars
+  .command("import <files...>")
+  .description(
+    "import intraday bars from Profit chart exports (one file per contract, e.g. WINZ26_F_0_1min_….csv)",
+  )
+  .action(async (files: string[]) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      await runBarsImport(ctx, files);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
 
 const journal = program
   .command("journal")
