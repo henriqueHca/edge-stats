@@ -1,0 +1,119 @@
+# Trade journal
+
+`edgestats journal` and the dashboard's **Journal** page turn your own
+executions into a trading journal: every round trip with its result, the
+setup you traded, what went right or wrong, and the statistics by setup,
+symbol, side, weekday, hour or tag. The page is written in Portuguese; the
+CLI in English.
+
+```bash
+edgestats journal import extrato.csv          # fills or a round-trip report
+edgestats journal list                         # last 30 trades, with ids
+edgestats journal note 23ab6c38 --setup Rompimento --tag "Seguiu o plano" --rating 4 --stop 100 --note "rompeu a máxima"
+edgestats journal stats --by setup             # also: symbol, direction, weekday, hour, tag
+edgestats journal config --fee WIN=0.25        # cost per contract per side not in the statement
+edgestats serve                                # the Journal page: import, chart, annotate
+```
+
+Everything lives in `<dataDir>/journal/` as plain JSON (`fills.json`,
+`notes.json`, `settings.json`). Back it up with the rest of your store.
+
+## Importing
+
+The importer reads the CSVs Brazilian platforms and brokers export, and
+generic English ones:
+
+- **One row per execution**: symbol, side, quantity, price and time, e.g.
+  `Ativo;C/V;Qtd;Preço;Data/Hora;Taxas`. Every fee-like column
+  (`Taxas`, `Corretagem`, `Emolumentos`, `commission`, …) is summed.
+- **One row per operation** (performance reports): symbol, entry and exit
+  time, quantity, entry side and buy/sell (or entry/exit) prices, e.g.
+  `Ativo;Abertura;Fechamento;Qtd;Lado;Preço Compra;Preço Venda`. Each row
+  becomes its entry and exit fill.
+
+Headers are matched without case or accents. Lines before the header
+(account, period) are skipped. With `;` as the delimiter the decimal mark is
+the comma (`128.450`, `5.432,5`); override with `--decimal`. Dates are
+`dd/mm/yyyy` (use `--month-first` for US files) or ISO 8601, and a time
+without an offset is read in the journal's zone (America/Sao_Paulo by
+default). Rows that cannot be read are listed with their line number and
+reason. Files that are not UTF-8 (Windows-1252) are handled by the
+dashboard upload.
+
+### Profit operations report
+
+Profit's operations report (`Ativo;Abertura;Fechamento;Tempo Operação;Qtd
+Compra;Qtd Venda;Lado;Preço Compra;Preço Venda;…;Res. Operação;…;Comissões;Total`,
+Windows-1252, a few preamble lines) imports as is, and is the recommended
+source: it has entry and exit times. Brokerage notes (notas de corretagem)
+have no times, so trades within a day cannot be ordered from them.
+
+- Entry and exit are printed to the minute but the holding time to the
+  second; when entry + `Tempo Operação` falls inside the printed exit
+  minute, it becomes the exit time.
+- Positions still open (no `Fechamento`) are skipped and listed.
+- Each operation's `Res. Operação` is checked against the journal's
+  multiplier for its symbol. When three in four operations agree and you
+  have not set a multiplier, the report's is adopted and saved; a setting
+  that disagrees is kept and flagged. This is how the defaults below were
+  confirmed.
+- Profit's report lists `Comissões` as 0 for most brokers: set your real
+  per-contract cost with `edgestats journal config --fee WIN=… --fee WDO=…`
+  or the page's settings.
+
+Re-importing the same file adds nothing: a fill's id hashes its content and
+its position among identical fills. Import overlapping statements freely.
+
+Contract codes are grouped under their root: `WINZ25`, `WINF26`, `WIN$N`
+and `WINFUT` are all `WIN`, so a trade held through a roll and the whole
+history of the mini index read as one symbol. `--map FROM=TO` overrides it.
+
+## How a trade is built
+
+- A trade runs from flat to flat, per symbol. Adding scales in, partial
+  exits scale out, and a fill that crosses zero closes the trade and opens
+  the opposite one with the remainder (its fee is split by quantity).
+- `avgEntry` and `avgExit` average each side; `points` is
+  (avgExit − avgEntry) × direction, per contract.
+- Result = direction × (exit value − entry value) × multiplier − fees,
+  where fees are the statement's plus the configured cost per contract per
+  side. Multipliers default to the B3 contracts (WIN 0.20, IND 1, WDO 10,
+  DOL 50, BIT 0.01 per point) and to 1 elsewhere.
+- The trade date comes from the store's session calendar when the symbol is
+  configured (so `"exchange": "B3"` applies), otherwise the entry's local
+  date.
+- With bars in the store, **MAE / MFE** (most points against / in favour,
+  per contract) are measured over every bar overlapping the trade: an upper
+  bound at bar resolution.
+- A planned stop in points on a trade's note gives its result in **R**.
+
+## Statistics
+
+Net result, win rate, payoff (average win ÷ average loss), profit factor,
+expectancy per trade, maximum drawdown of the cumulative result, best and
+worst trade, longest win and loss streaks, average holding time and average
+R, overall and per group. Open trades are counted but left out.
+
+The win rate is an estimate like every other on this dashboard: it carries
+N and a Wilson 95% interval, and it is flagged as a low sample below the
+config's `minN.warn`. Fifteen trades of one setup is a wide interval; the
+interval, not the percentage, says whether one setup really beats another.
+
+## With the rest of Edge Stats
+
+Each import also rebuilds the `TRADED` / `TRADED_WIN` / `TRADED_LOSS` day
+tags ([trades.md](trades.md)) from the journal's fills on configured
+symbols, so market questions can condition on the days you traded:
+
+```bash
+edgestats query "eventOccurs('TRADED_WIN') WHERE eventDay('TRADED') AND gapDir = up" --symbol WIN
+```
+
+## The API
+
+`edgestats serve` exposes `GET /api/journal` (filters `from`, `to`,
+`symbol`, `setup`, `direction`, `tag`, grouping `by`),
+`GET /api/journal/trips/:id/bars`, `PUT /api/journal/trips/:id/note`,
+`PUT /api/journal/settings` and `POST /api/journal/import`. The writes only
+accept `application/json`, from a localhost page, addressed to a local host
+name, so another website open in your browser cannot write to your journal.

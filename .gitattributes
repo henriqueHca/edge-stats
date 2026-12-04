@@ -2,3 +2,5 @@
 *.parquet binary
 *.png binary
 *.gif binary
+# Statement fixtures stay byte-exact: Windows-1252, CRLF, as platforms export them.
+packages/core/test/fixtures/*.csv -text

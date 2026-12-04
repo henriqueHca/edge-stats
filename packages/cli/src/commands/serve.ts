@@ -14,11 +14,23 @@ import {
   DslSyntaxError,
   QueryError,
   SESSION_BARS_MAX_CONTEXT,
+  buildJournalView,
+  checkReportedMultipliers,
   describeRegistry,
   freshness,
   getSessionBars,
   getSessions,
+  getTripBars,
+  importJournalFills,
+  journalSettingsSchema,
   listAdapters,
+  loadJournal,
+  parseFillsCsv,
+  refreshTradeTagsFromJournal,
+  saveJournalSettings,
+  saveTripNote,
+  toJournalFills,
+  tripNoteSchema,
   readLiveState,
   runPreset,
   runQuery,
@@ -52,6 +64,33 @@ const presetBodySchema = z.object({
   force: z.boolean().optional(),
 });
 
+const journalQuerySchema = z.object({
+  from: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  to: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  symbol: z.string().optional(),
+  setup: z.string().optional(),
+  direction: z.enum(["long", "short"]).optional(),
+  tag: z.string().optional(),
+  by: z.enum(["setup", "symbol", "direction", "weekday", "hour", "tag"]).optional(),
+});
+
+const journalImportSchema = z.object({
+  csv: z.string().min(1).max(20_000_000),
+  filename: z.string().max(200).default("upload.csv"),
+  map: z.record(z.string(), z.string()).optional(),
+  decimal: z.enum([",", "."]).optional(),
+  timeZone: z.string().optional(),
+  monthFirst: z.boolean().optional(),
+});
+
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
 const sessionBarsQuerySchema = z.object({
   context: z.coerce.number().int().min(0).max(SESSION_BARS_MAX_CONTEXT).optional(),
 });
@@ -67,6 +106,38 @@ export function buildApp(ctx: CliContext): Hono {
           : undefined,
     }),
   );
+
+  /*
+    Journal writes change files in the data directory, so they only accept
+    JSON (which makes a browser send a CORS preflight that other origins
+    fail), only from a localhost page, and only when the request was
+    addressed to a local host name (a DNS-rebinding page addresses its own).
+  */
+  const allowedHosts = new Set([...LOCAL_HOSTS, ctx.config.serve.host]);
+  app.use("/api/journal/*", async (c, next) => {
+    if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS") {
+      const type = c.req.header("content-type") ?? "";
+      if (!type.toLowerCase().startsWith("application/json")) {
+        return c.json({ error: "journal writes take application/json" }, 415);
+      }
+      const origin = c.req.header("origin");
+      if (origin !== undefined) {
+        let originHost: string;
+        try {
+          originHost = new URL(origin).hostname;
+        } catch {
+          originHost = "";
+        }
+        if (!LOCAL_HOSTS.has(originHost)) {
+          return c.json({ error: "journal writes are only accepted from a localhost page" }, 403);
+        }
+      }
+      if (!allowedHosts.has(new URL(c.req.url).hostname)) {
+        return c.json({ error: "journal writes are only accepted on a local host name" }, 403);
+      }
+    }
+    await next();
+  });
 
   app.onError((err, c) => {
     if (err instanceof QueryError) {
@@ -134,6 +205,74 @@ export function buildApp(ctx: CliContext): Hono {
   // Live Board state: the board writes the 'live_state' meta seam every
   // evaluation pass; absent or unparseable reads as { enabled: false }.
   app.get("/api/live/state", async (c) => c.json(await readLiveState(ctx.store)));
+
+  // Trade journal: round trips rebuilt from <dataDir>/journal on every read.
+  app.get("/api/journal", async (c) => {
+    const q = journalQuerySchema.parse(c.req.query());
+    const { by, ...filter } = q;
+    const opts = Object.fromEntries(
+      Object.entries({ ...filter, groupBy: by }).filter(([, v]) => v !== undefined && v !== ""),
+    );
+    return c.json(await buildJournalView(ctx.dataDir, ctx.config, ctx.store, opts));
+  });
+  app.get("/api/journal/trips/:id/bars", async (c) => {
+    const result = await getTripBars(ctx.dataDir, ctx.config, ctx.store, c.req.param("id"));
+    if (result === null) return c.json({ error: "no trade with this id" }, 404);
+    return c.json(result);
+  });
+  app.put("/api/journal/trips/:id/note", async (c) => {
+    const note = tripNoteSchema.parse(await c.req.json());
+    const id = c.req.param("id");
+    const view = await buildJournalView(ctx.dataDir, ctx.config, null);
+    if (!view.trips.some((t) => t.id === id))
+      return c.json({ error: "no trade with this id" }, 404);
+    return c.json({ note: saveTripNote(ctx.dataDir, id, note) });
+  });
+  app.put("/api/journal/settings", async (c) => {
+    const patch = journalSettingsSchema.partial().parse(await c.req.json());
+    try {
+      return c.json({ settings: saveJournalSettings(ctx.dataDir, patch) });
+    } catch (err) {
+      if (err instanceof z.ZodError) throw err;
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+  app.post("/api/journal/import", async (c) => {
+    const body = journalImportSchema.parse(await c.req.json());
+    const { settings } = loadJournal(ctx.dataDir);
+    let parsed: ReturnType<typeof parseFillsCsv>;
+    try {
+      parsed = parseFillsCsv(body.csv, {
+        timeZone: body.timeZone ?? settings.timeZone,
+        dayFirst: body.monthFirst !== true,
+        ...(body.decimal !== undefined ? { decimal: body.decimal } : {}),
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+    const fills = toJournalFills(parsed.fills, {
+      source: `${body.filename.replace(/[^\w.\- ]/g, "_")} (${parsed.contentHash})`,
+      storeSymbols: ctx.config.symbols.map((s) => s.symbol),
+      map: body.map ?? {},
+    });
+    const multipliers = checkReportedMultipliers(
+      ctx.dataDir,
+      parsed.reported,
+      ctx.config.symbols.map((s) => s.symbol),
+      body.map ?? {},
+    );
+    const result = importJournalFills(ctx.dataDir, fills);
+    const taggedDays =
+      fills.length > 0 ? await refreshTradeTagsFromJournal(ctx.store, ctx.config) : null;
+    return c.json({
+      ...result,
+      layout: parsed.layout,
+      columns: parsed.columns,
+      skipped: parsed.skipped,
+      multipliers,
+      taggedDays,
+    });
+  });
 
   // Static dashboard build, when present.
   const webDist = join(packagedDataRoot(), "packages", "web", "dist");

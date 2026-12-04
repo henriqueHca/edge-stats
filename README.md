@@ -132,6 +132,10 @@ edgestats query "eventOccurs('TRADED_WIN') WHERE eventDay('TRADED') AND prevNr7"
 
 That second line is your realized day-win rate on NR7 sessions, with its N and 95% CI, next to which the unconditioned rate is one query away. Setup base rates and your own execution finally share an envelope. Details, conventions, and the exact win/loss definition: [docs/trades.md](docs/trades.md).
 
+## Trade journal
+
+`edgestats journal import extrato.csv` and the dashboard's Journal page turn your executions into round trips with their results, MAE/MFE from your bars, and a note per trade (setup, tags, rating, planned stop, free text). Statistics come back by setup, symbol, side, weekday, hour or tag, and the win rate carries its N and 95% interval like every other estimate. It reads Brazilian platform exports (`;`, decimal comma, `dd/mm/yyyy`) and groups B3 contract codes under their root. Details: [docs/journal.md](docs/journal.md).
+
 ## MCP
 
 `@luxalgo/edge-stats-mcp` (stdio and streamable HTTP) exposes the engine to agents through ten read-only tools:

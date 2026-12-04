@@ -9,6 +9,7 @@ import { Shell } from "./components/layout";
 import { EmptyState } from "./components/ui";
 import { BuilderPage } from "./pages/builder";
 import { DataPage } from "./pages/data";
+import { JournalPage } from "./pages/journal";
 import { LivePage } from "./pages/live";
 import { ReportPage } from "./pages/report";
 import { ReportsPage } from "./pages/reports";
@@ -21,10 +22,11 @@ export function App() {
         <Route path="/report/:id" component={ReportPage} />
         <Route path="/builder" component={BuilderPage} />
         <Route path="/live" component={LivePage} />
+        <Route path="/journal" component={JournalPage} />
         <Route path="/data" component={DataPage} />
         <Route>
           <EmptyState title="Nothing at this address">
-            <p>Pick a page from the navigation above. Reports, Builder, Live, or Data.</p>
+            <p>Pick a page from the navigation above. Reports, Builder, Live, Journal, or Data.</p>
           </EmptyState>
         </Route>
       </Switch>

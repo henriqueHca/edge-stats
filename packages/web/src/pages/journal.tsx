@@ -1,0 +1,1023 @@
+/*
+  '/journal': the trade journal. Import a statement, see every round trip
+  with its result, write down the setup, tags, rating, planned stop and
+  notes, and read the statistics back by setup, symbol, side, weekday,
+  hour or tag. The win rate is an estimate like any other on this
+  dashboard, so it renders with N and its 95% interval.
+
+  The journal is written in Portuguese: it is the trader's own notebook.
+*/
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Star, Upload, X } from "lucide-react";
+import type {
+  JournalGroupBy,
+  JournalImportResult,
+  JournalQuery,
+  JournalSettings,
+  JournalSummary,
+  JournalTrip,
+  TripNote,
+} from "../lib/api";
+import { api } from "../lib/api";
+import { useAsync } from "../lib/hooks";
+import { cn } from "../lib/utils";
+import { Estimate, EstimateInline } from "../components/estimate";
+import {
+  DailyBars,
+  EquityChart,
+  TradeChart,
+  fmtMoney,
+  fmtPrice,
+  moneyTone,
+} from "../components/journal-charts";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  ErrorNote,
+  Labeled,
+  NativeSelect,
+  Panel,
+  PanelHeader,
+  SectionLabel,
+  Skeleton,
+  TextInput,
+  inputClass,
+  tableHeadClass,
+} from "../components/ui";
+
+const GROUPS: { id: JournalGroupBy; label: string }[] = [
+  { id: "setup", label: "Setup" },
+  { id: "symbol", label: "Ativo" },
+  { id: "direction", label: "Lado" },
+  { id: "weekday", label: "Dia da semana" },
+  { id: "hour", label: "Hora da entrada" },
+  { id: "tag", label: "Tag" },
+];
+
+const NO_SETUP = "(sem setup)";
+
+/** The importer's skip reasons (fixed strings in core), for the Portuguese page. */
+const SKIP_REASONS_PT: Record<string, string> = {
+  "position still open (no exit time)": "posição ainda aberta",
+  "no symbol (summary or blank row)": "linha de total ou em branco",
+  "no executed quantity": "sem quantidade executada",
+  "no quantity": "sem quantidade",
+  "no valid price": "sem preço válido",
+  "entry or exit time not recognized": "horário de entrada ou saída não reconhecido",
+  "entry side (C/V) missing: cannot tell a long from a short": "sem o lado (C/V) da entrada",
+  "entry or exit price missing (position still open?)": "sem preço de entrada ou saída",
+};
+
+function fmtNumber(x: number | null, digits = 2): string {
+  if (x === null) return "—";
+  return x.toLocaleString("pt-BR", { maximumFractionDigits: digits });
+}
+
+function fmtDuration(min: number | null): string {
+  if (min === null) return "—";
+  if (min < 1) return `${Math.round(min * 60)}s`;
+  if (min < 60) return `${Math.round(min)} min`;
+  return `${Math.floor(min / 60)}h${String(Math.round(min % 60)).padStart(2, "0")}`;
+}
+
+function clock(iso: string | null, tz: string): string {
+  if (iso === null) return "aberto";
+  return new Intl.DateTimeFormat("pt-BR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZone: tz,
+  }).format(new Date(iso));
+}
+
+function fmtDate(iso: string): string {
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+}
+
+/* ---------------------------------------------------------------- import */
+
+function ImportButton({ onDone }: { onDone: (r: JournalImportResult) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const pick = async (file: File) => {
+    setBusy(true);
+    setError(null);
+    try {
+      // Statements from Brazilian platforms are often Windows-1252, not UTF-8.
+      const buf = await file.arrayBuffer();
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      } catch {
+        text = new TextDecoder("windows-1252").decode(buf);
+      }
+      onDone(await api.journalImport({ csv: text, filename: file.name }));
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+      if (input.current) input.current.value = "";
+    }
+  };
+  return (
+    <div className="flex flex-col items-end gap-2">
+      <input
+        ref={input}
+        type="file"
+        accept=".csv,.txt,text/csv"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void pick(file);
+        }}
+      />
+      <Button variant="primary" disabled={busy} onClick={() => input.current?.click()}>
+        <Upload className="size-3.5" aria-hidden="true" />
+        {busy ? "importando…" : "Importar extrato (CSV)"}
+      </Button>
+      {error ? <ErrorNote error={error} compact /> : null}
+    </div>
+  );
+}
+
+function ImportReport({ result, onClose }: { result: JournalImportResult; onClose: () => void }) {
+  return (
+    <Panel className="mt-6 p-4">
+      <div className="flex items-start justify-between gap-4">
+        <div className="text-sm">
+          <span className="font-medium">{result.added} execuções novas importadas</span>
+          <span className="text-muted-foreground">
+            {" "}
+            · {result.duplicates} já estavam no diário · {result.total} no total ·{" "}
+            {result.layout === "fills" ? "uma linha por execução" : "uma linha por operação"}
+          </span>
+          <div className="stat mt-1.5 font-mono text-[11px] text-faint">
+            colunas lidas:{" "}
+            {Object.entries(result.columns)
+              .map(([k, v]) => `${k} = "${v}"`)
+              .join(" · ")}
+          </div>
+          {result.multipliers.length > 0 ? (
+            <div className="mt-2 space-y-0.5 text-xs">
+              {result.multipliers.map((m) => (
+                <div
+                  key={m.symbol}
+                  className={m.status === "ok" ? "text-muted-foreground" : "text-warning"}
+                >
+                  {m.symbol}:{" "}
+                  {m.status === "ok"
+                    ? `R$ ${fmtNumber(m.configured, 4)} por ponto confere com o resultado do relatório (${m.rows} operações)`
+                    : m.status === "adopted"
+                      ? `o relatório usa R$ ${fmtNumber(m.implied, 4)} por ponto (o padrão era ${fmtNumber(m.configured, 4)}); valor salvo na configuração`
+                      : m.status === "mismatch"
+                        ? `o relatório indica R$ ${fmtNumber(m.implied, 4)} por ponto, mas sua configuração diz ${fmtNumber(m.configured, 4)}; mantive a sua`
+                        : "os resultados do relatório não indicam um valor de ponto único; confira a configuração"}
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {result.skipped.length > 0 ? (
+            <div className="mt-2 text-xs text-warning">
+              {result.skipped.length} linha(s) ignorada(s):{" "}
+              {result.skipped
+                .slice(0, 5)
+                .map((s) => `linha ${s.line} (${SKIP_REASONS_PT[s.reason] ?? s.reason})`)
+                .join("; ")}
+              {result.skipped.length > 5 ? "; …" : ""}
+            </div>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="text-faint hover:text-foreground"
+          aria-label="fechar"
+        >
+          <X className="size-4" />
+        </button>
+      </div>
+    </Panel>
+  );
+}
+
+/* --------------------------------------------------------------- summary */
+
+function Kpi({
+  label,
+  value,
+  tone,
+  sub,
+}: {
+  label: string;
+  value: string;
+  tone?: string;
+  sub?: string;
+}) {
+  return (
+    <Panel className="p-4">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className={cn("stat mt-1.5 text-xl font-medium tracking-tight", tone)}>{value}</div>
+      {sub ? <div className="stat mt-1 font-mono text-[11px] text-faint">{sub}</div> : null}
+    </Panel>
+  );
+}
+
+function SummaryGrid({ s }: { s: JournalSummary }) {
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <Panel accent="prism" className="p-4 sm:col-span-2 lg:col-span-1 lg:row-span-2">
+        <div className="text-xs text-muted-foreground">Resultado líquido</div>
+        <div className={cn("stat mt-1.5 text-4xl font-medium tracking-tight", moneyTone(s.net))}>
+          {fmtMoney(s.net, true)}
+        </div>
+        <div className="stat mt-2 font-mono text-[11px] text-faint">
+          {fmtNumber(s.pointsTotal, 1)} pontos · taxas {fmtMoney(s.fees)}
+        </div>
+        <div className="mt-5">
+          <Estimate
+            size="sm"
+            label="Taxa de acerto"
+            facts={{
+              estimate: s.winRate?.estimate ?? null,
+              ci95: s.winRate?.ci95 ?? null,
+              n: s.trades,
+              lowSample: s.winRate?.lowSample ?? false,
+            }}
+          />
+        </div>
+      </Panel>
+      <Kpi
+        label="Trades"
+        value={String(s.trades)}
+        sub={`${s.wins} ganhos · ${s.losses} perdas · ${s.breakeven} zero${s.open > 0 ? ` · ${s.open} aberto(s)` : ""}`}
+      />
+      <Kpi
+        label="Payoff (ganho médio ÷ perda média)"
+        value={fmtNumber(s.payoff)}
+        sub={`${fmtMoney(s.avgWin)} / ${fmtMoney(s.avgLoss)}`}
+      />
+      <Kpi
+        label="Fator de lucro"
+        value={fmtNumber(s.profitFactor)}
+        sub={`${fmtMoney(s.grossProfit)} ÷ ${fmtMoney(Math.abs(s.grossLoss))}`}
+      />
+      <Kpi
+        label="Expectativa por trade"
+        value={fmtMoney(s.expectancy, true)}
+        tone={moneyTone(s.expectancy)}
+        sub={
+          s.avgR !== null
+            ? `R médio ${fmtNumber(s.avgR)} (${s.rTrades} com stop)`
+            : "anote o stop para ver em R"
+        }
+      />
+      <Kpi
+        label="Drawdown máximo"
+        value={fmtMoney(-s.maxDrawdown)}
+        tone={s.maxDrawdown > 0 ? "text-destructive" : undefined}
+        sub={`melhor ${fmtMoney(s.best, true)} · pior ${fmtMoney(s.worst, true)}`}
+      />
+      <Kpi
+        label="Sequências máximas"
+        value={`${s.maxConsecutiveWins}G / ${s.maxConsecutiveLosses}P`}
+        sub={`tempo médio ${fmtDuration(s.avgDurationMin)}`}
+      />
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------- trade note */
+
+function TagChips({
+  options,
+  value,
+  onChange,
+}: {
+  options: string[];
+  value: string[];
+  onChange: (v: string[]) => void;
+}) {
+  const [custom, setCustom] = useState("");
+  const all = [...new Set([...options, ...value])];
+  const toggle = (t: string) =>
+    onChange(value.includes(t) ? value.filter((x) => x !== t) : [...value, t]);
+  return (
+    <div>
+      <div className="flex flex-wrap gap-1.5">
+        {all.map((t) => {
+          const on = value.includes(t);
+          return (
+            <button
+              key={t}
+              type="button"
+              aria-pressed={on}
+              onClick={() => toggle(t)}
+              className={cn(
+                "rounded-full border px-2.5 py-1 text-[12px] transition-colors",
+                on
+                  ? "border-chart-1/40 bg-chart-1/15 text-foreground"
+                  : "border-border text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {on ? "✓ " : ""}
+              {t}
+            </button>
+          );
+        })}
+      </div>
+      <form
+        className="mt-2 flex gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const t = custom.trim();
+          if (t !== "" && !value.includes(t)) onChange([...value, t]);
+          setCustom("");
+        }}
+      >
+        <input
+          className={cn(inputClass, "max-w-56")}
+          placeholder="nova tag…"
+          value={custom}
+          onChange={(e) => setCustom(e.target.value)}
+        />
+      </form>
+    </div>
+  );
+}
+
+function Rating({
+  value,
+  onChange,
+}: {
+  value: number | undefined;
+  onChange: (v: number | undefined) => void;
+}) {
+  return (
+    <div className="flex items-center gap-1" role="radiogroup" aria-label="nota da execução">
+      {[1, 2, 3, 4, 5].map((n) => (
+        <button
+          key={n}
+          type="button"
+          role="radio"
+          aria-checked={value === n}
+          aria-label={`${n} de 5`}
+          onClick={() => onChange(value === n ? undefined : n)}
+          className="p-0.5"
+        >
+          <Star
+            className={cn(
+              "size-4",
+              value !== undefined && n <= value ? "fill-warning text-warning" : "text-faint",
+            )}
+          />
+        </button>
+      ))}
+      <span className="ml-2 text-xs text-faint">
+        {value === undefined ? "sem nota" : `${value}/5`}
+      </span>
+    </div>
+  );
+}
+
+function TripEditor({
+  trip,
+  settings,
+  onSaved,
+}: {
+  trip: JournalTrip;
+  settings: JournalSettings;
+  onSaved: () => void;
+}) {
+  const [note, setNote] = useState<TripNote>(trip.note ?? {});
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+  const [error, setError] = useState<Error | null>(null);
+  useEffect(() => {
+    setNote(trip.note ?? {});
+    setState("idle");
+    setError(null);
+  }, [trip.id]);
+  const update = (patch: Partial<TripNote>) => {
+    setNote((n) => ({ ...n, ...patch }));
+    setState("idle");
+  };
+  const save = async () => {
+    setState("saving");
+    setError(null);
+    try {
+      const { updatedAt: _ignored, ...body } = note;
+      await api.saveTripNote(trip.id, body);
+      setState("saved");
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setState("idle");
+    }
+  };
+  const r = trip.points !== null && note.stopPoints ? trip.points / note.stopPoints : null;
+  return (
+    <div className="grid gap-4">
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Labeled label="Setup">
+          <input
+            className={inputClass}
+            list="journal-setups"
+            value={note.setup ?? ""}
+            placeholder="Rompimento, Consolidação…"
+            onChange={(e) => update({ setup: e.target.value })}
+          />
+          <datalist id="journal-setups">
+            {settings.setups.map((s) => (
+              <option key={s} value={s} />
+            ))}
+          </datalist>
+        </Labeled>
+        <Labeled label="Stop planejado (pontos)">
+          <TextInput
+            type="number"
+            value={note.stopPoints === undefined ? "" : String(note.stopPoints)}
+            placeholder="ex.: 100"
+            onChange={(v) => {
+              const n = Number(v);
+              update({ stopPoints: v === "" || !(n > 0) ? undefined : n });
+            }}
+          />
+        </Labeled>
+        <Labeled label="Resultado em R">
+          <div className={cn("stat flex h-8 items-center font-mono text-sm", moneyTone(r))}>
+            {r === null ? "—" : `${r > 0 ? "+" : ""}${fmtNumber(r)} R`}
+          </div>
+        </Labeled>
+      </div>
+      <Labeled label="Execução">
+        <Rating value={note.rating} onChange={(rating) => update({ rating })} />
+      </Labeled>
+      <Labeled label="Tags (o que aconteceu)">
+        <TagChips
+          options={settings.tags}
+          value={note.tags ?? []}
+          onChange={(tags) => update({ tags })}
+        />
+      </Labeled>
+      <Labeled label="Observações">
+        <textarea
+          className={cn(inputClass, "h-28 py-2 leading-relaxed")}
+          value={note.notes ?? ""}
+          placeholder="Por que entrou, o que viu no gráfico, como se sentiu, o que faria diferente…"
+          onChange={(e) => update({ notes: e.target.value })}
+        />
+      </Labeled>
+      <div className="flex items-center gap-3">
+        <Button variant="primary" disabled={state === "saving"} onClick={() => void save()}>
+          {state === "saving" ? "salvando…" : "Salvar anotação"}
+        </Button>
+        {state === "saved" ? <span className="text-xs text-success">✓ salvo</span> : null}
+        {error ? <ErrorNote error={error} compact /> : null}
+      </div>
+    </div>
+  );
+}
+
+function TripDetail({
+  trip,
+  settings,
+  onClose,
+  onSaved,
+}: {
+  trip: JournalTrip;
+  settings: JournalSettings;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const bars = useAsync((signal) => api.journalTripBars(trip.id, signal), [trip.id]);
+  const tz = settings.timeZone;
+  return (
+    <Panel className="mt-4">
+      <PanelHeader
+        right={
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-faint hover:text-foreground"
+            aria-label="fechar"
+          >
+            <X className="size-4" />
+          </button>
+        }
+      >
+        {fmtDate(trip.tradeDate)} · {trip.symbol} ({trip.rawSymbols.join(", ")}) ·{" "}
+        {trip.direction === "long" ? "compra" : "venda"} · id {trip.id.slice(0, 8)}
+      </PanelHeader>
+      <div className="grid gap-6 p-4 lg:grid-cols-[3fr_2fr]">
+        <div>
+          <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1">
+            <span
+              className={cn("stat text-2xl font-medium tracking-tight", moneyTone(trip.netPnl))}
+            >
+              {fmtMoney(trip.netPnl, true)}
+            </span>
+            <span className="stat font-mono text-xs text-muted-foreground">
+              {fmtNumber(trip.points, 1)} pts × {trip.quantity} · {fmtPrice(trip.avgEntry)} →{" "}
+              {fmtPrice(trip.avgExit)} · {clock(trip.entryAt, tz)}–{clock(trip.exitAt, tz)} ·{" "}
+              {fmtDuration(trip.durationMin)}
+            </span>
+          </div>
+          <div className="stat mt-1 font-mono text-[11px] text-faint">
+            bruto {fmtMoney(trip.grossPnl, true)} · taxas {fmtMoney(trip.fees)} · multiplicador{" "}
+            {trip.multiplier} · posição máx. {trip.maxPosition}
+            {trip.mae !== null
+              ? ` · contra ${fmtNumber(trip.mae, 1)} pts · a favor ${fmtNumber(trip.mfe, 1)} pts`
+              : ""}
+          </div>
+          <div className="mt-4">
+            {bars.loading ? <Skeleton className="h-64 w-full" /> : null}
+            {bars.error ? <ErrorNote error={bars.error} compact /> : null}
+            {bars.data && bars.data.bars.length > 0 ? (
+              <TradeChart bars={bars.data.bars} trip={trip} tz={tz} tf={bars.data.tf} />
+            ) : null}
+            {bars.data?.note ? (
+              <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
+                Sem gráfico: {bars.data.note}
+              </div>
+            ) : null}
+          </div>
+          <table className="mt-4 w-full text-xs">
+            <thead>
+              <tr>
+                <th className={tableHeadClass}>Hora</th>
+                <th className={tableHeadClass}>Execução</th>
+                <th className={tableHeadClass}>Qtd</th>
+                <th className={tableHeadClass}>Preço</th>
+                <th className={tableHeadClass}>Taxa</th>
+              </tr>
+            </thead>
+            <tbody className="stat font-mono">
+              {trip.legs.map((l, i) => (
+                <tr key={`${l.fillId}-${i}`} className="border-t border-white/[0.05]">
+                  <td className="py-1 pr-3">{clock(l.executedAt, tz)}</td>
+                  <td className="py-1 pr-3">
+                    {l.side === "buy" ? "compra" : "venda"} (
+                    {l.role === "entry" ? "entrada" : "saída"})
+                  </td>
+                  <td className="py-1 pr-3">{l.quantity}</td>
+                  <td className="py-1 pr-3">{fmtPrice(l.price)}</td>
+                  <td className="py-1 pr-3">{fmtMoney(l.fee)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <TripEditor trip={trip} settings={settings} onSaved={onSaved} />
+      </div>
+    </Panel>
+  );
+}
+
+/* --------------------------------------------------------------- settings */
+
+function SettingsPanel({
+  settings,
+  symbols,
+  onSaved,
+}: {
+  settings: JournalSettings;
+  symbols: string[];
+  onSaved: () => void;
+}) {
+  const [draft, setDraft] = useState(settings);
+  const [setupsText, setSetupsText] = useState(settings.setups.join(", "));
+  const [tagsText, setTagsText] = useState(settings.tags.join(", "));
+  const [error, setError] = useState<Error | null>(null);
+  const [saved, setSaved] = useState(false);
+  const rows = [...new Set([...symbols, ...Object.keys(settings.contracts)])].sort();
+  const setContract = (sym: string, key: "multiplier" | "feePerContract", raw: string) => {
+    const n = Number(raw);
+    const c = { ...(draft.contracts[sym] ?? {}) };
+    if (raw === "" || !Number.isFinite(n)) delete c[key];
+    else c[key] = n;
+    setDraft({ ...draft, contracts: { ...draft.contracts, [sym]: c } });
+    setSaved(false);
+  };
+  const split = (s: string) =>
+    s
+      .split(",")
+      .map((x) => x.trim())
+      .filter((x) => x !== "");
+  const save = async () => {
+    setError(null);
+    try {
+      await api.saveJournalSettings({
+        ...draft,
+        setups: split(setupsText),
+        tags: split(tagsText),
+      });
+      setSaved(true);
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    }
+  };
+  return (
+    <Panel className="mt-6 p-4">
+      <SectionLabel>Configuração dos contratos</SectionLabel>
+      <p className="mt-2 max-w-3xl text-xs leading-relaxed text-muted-foreground">
+        Valor do ponto por contrato (WIN R$0,20 · WDO R$10 · BIT R$0,01; quando o extrato é um
+        relatório de operações do Profit, o valor é conferido com o resultado dele) e custo por
+        contrato por lado (corretagem + emolumentos) que não venha no extrato. Em branco usa o
+        padrão. Alterar aqui recalcula todo o histórico.
+      </p>
+      <table className="mt-3 text-sm">
+        <thead>
+          <tr>
+            <th className={tableHeadClass}>Ativo</th>
+            <th className={tableHeadClass}>R$ por ponto</th>
+            <th className={tableHeadClass}>Custo por contrato/lado</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((sym) => (
+            <tr key={sym}>
+              <td className="py-1 pr-3 font-mono text-xs">{sym}</td>
+              <td className="py-1 pr-3">
+                <input
+                  aria-label={`multiplicador ${sym}`}
+                  className={cn(inputClass, "w-28 font-mono text-xs")}
+                  type="number"
+                  step="any"
+                  placeholder="padrão"
+                  value={draft.contracts[sym]?.multiplier ?? ""}
+                  onChange={(e) => setContract(sym, "multiplier", e.target.value)}
+                />
+              </td>
+              <td className="py-1 pr-3">
+                <input
+                  aria-label={`custo ${sym}`}
+                  className={cn(inputClass, "w-28 font-mono text-xs")}
+                  type="number"
+                  step="any"
+                  placeholder="0"
+                  value={draft.contracts[sym]?.feePerContract ?? ""}
+                  onChange={(e) => setContract(sym, "feePerContract", e.target.value)}
+                />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+        <Labeled label="Setups sugeridos (separados por vírgula)">
+          <input
+            className={inputClass}
+            value={setupsText}
+            onChange={(e) => setSetupsText(e.target.value)}
+          />
+        </Labeled>
+        <Labeled label="Tags sugeridas (separadas por vírgula)">
+          <input
+            className={inputClass}
+            value={tagsText}
+            onChange={(e) => setTagsText(e.target.value)}
+          />
+        </Labeled>
+      </div>
+      <div className="mt-4 flex items-center gap-3">
+        <Button variant="primary" onClick={() => void save()}>
+          Salvar configuração
+        </Button>
+        {saved ? <span className="text-xs text-success">✓ salvo</span> : null}
+        {error ? <ErrorNote error={error} compact /> : null}
+      </div>
+    </Panel>
+  );
+}
+
+/* ------------------------------------------------------------------- page */
+
+export function JournalPage() {
+  const [query, setQuery] = useState<JournalQuery>({ by: "setup" });
+  const [selected, setSelected] = useState<string | null>(null);
+  const [imported, setImported] = useState<JournalImportResult | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const view = useAsync((signal) => api.journal(query, signal), [JSON.stringify(query)]);
+  const data = view.data;
+  const trip = useMemo(() => data?.trips.find((t) => t.id === selected) ?? null, [data, selected]);
+  const set = (patch: Partial<JournalQuery>) => setQuery((q) => ({ ...q, ...patch }));
+  const tz = data?.settings.timeZone ?? "America/Sao_Paulo";
+  const trips = useMemo(() => [...(data?.trips ?? [])].reverse(), [data]);
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-medium tracking-tight">Diário de trades</h1>
+          <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-muted-foreground">
+            Suas operações reais, agrupadas da entrada até zerar a posição. Anote o setup, o que fez
+            certo ou errado e acompanhe se está indo bem, com o tamanho da amostra em cada número.
+          </p>
+        </div>
+        <div className="flex items-start gap-2">
+          <Button onClick={() => setShowSettings((s) => !s)}>
+            {showSettings ? "Fechar configuração" : "Configurar"}
+          </Button>
+          <ImportButton
+            onDone={(r) => {
+              setImported(r);
+              view.reload();
+            }}
+          />
+        </div>
+      </div>
+
+      {imported ? <ImportReport result={imported} onClose={() => setImported(null)} /> : null}
+      {showSettings && data ? (
+        <SettingsPanel settings={data.settings} symbols={data.symbols} onSaved={view.reload} />
+      ) : null}
+
+      {view.error ? (
+        <div className="mt-8">
+          <ErrorNote error={view.error} />
+        </div>
+      ) : null}
+
+      {view.loading && data === null ? (
+        <div className="mt-8 grid gap-3 sm:grid-cols-4">
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} className="h-24" />
+          ))}
+        </div>
+      ) : null}
+
+      {data && data.fills === 0 ? (
+        <div className="mt-8">
+          <EmptyState title="O diário está vazio">
+            <p>
+              Exporte suas execuções da plataforma (Profit, Tryd, MetaTrader, extrato da corretora)
+              em CSV e clique em <b>Importar extrato</b>. Funciona com uma linha por execução
+              (Ativo; C/V; Qtd; Preço; Data/Hora; Taxas) ou uma linha por operação (Ativo; Abertura;
+              Fechamento; Qtd; Lado; Preço Compra; Preço Venda). Importar o mesmo arquivo de novo
+              não duplica nada.
+            </p>
+          </EmptyState>
+        </div>
+      ) : null}
+
+      {data && data.fills > 0 ? (
+        <>
+          <div className="mt-8 flex flex-wrap items-end gap-3">
+            <Labeled label="De">
+              <TextInput
+                type="date"
+                value={query.from ?? ""}
+                onChange={(v) => set({ from: v || undefined })}
+              />
+            </Labeled>
+            <Labeled label="Até">
+              <TextInput
+                type="date"
+                value={query.to ?? ""}
+                onChange={(v) => set({ to: v || undefined })}
+              />
+            </Labeled>
+            <Labeled label="Ativo">
+              <NativeSelect
+                value={query.symbol ?? ""}
+                onChange={(e) => set({ symbol: e.target.value || undefined })}
+              >
+                <option value="">todos</option>
+                {data.symbols.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Labeled>
+            <Labeled label="Setup">
+              <NativeSelect
+                value={query.setup ?? ""}
+                onChange={(e) => set({ setup: e.target.value || undefined })}
+              >
+                <option value="">todos</option>
+                {data.setupsInUse.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Labeled>
+            <Labeled label="Lado">
+              <NativeSelect
+                value={query.direction ?? ""}
+                onChange={(e) =>
+                  set({ direction: (e.target.value || undefined) as JournalQuery["direction"] })
+                }
+              >
+                <option value="">ambos</option>
+                <option value="long">compra</option>
+                <option value="short">venda</option>
+              </NativeSelect>
+            </Labeled>
+            <Labeled label="Tag">
+              <NativeSelect
+                value={query.tag ?? ""}
+                onChange={(e) => set({ tag: e.target.value || undefined })}
+              >
+                <option value="">todas</option>
+                {data.settings.tags.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Labeled>
+          </div>
+
+          <div className="mt-6">
+            <SummaryGrid s={data.summary} />
+          </div>
+
+          {data.equity.length > 1 ? (
+            <div className="mt-4 grid gap-4 lg:grid-cols-[3fr_2fr]">
+              <Panel className="p-4">
+                <SectionLabel>Resultado acumulado</SectionLabel>
+                <div className="mt-3">
+                  <EquityChart points={data.equity} />
+                </div>
+              </Panel>
+              <Panel className="p-4">
+                <SectionLabel>Resultado por dia</SectionLabel>
+                <div className="mt-3">
+                  <DailyBars days={data.days} />
+                </div>
+              </Panel>
+            </div>
+          ) : null}
+
+          <Panel className="mt-4">
+            <PanelHeader
+              right={
+                <NativeSelect
+                  aria-label="agrupar por"
+                  value={query.by ?? "setup"}
+                  onChange={(e) => set({ by: e.target.value as JournalGroupBy })}
+                >
+                  {GROUPS.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      por {g.label.toLowerCase()}
+                    </option>
+                  ))}
+                </NativeSelect>
+              }
+            >
+              onde você ganha e onde perde
+            </PanelHeader>
+            <div className="overflow-x-auto p-4">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr>
+                    <th className={tableHeadClass}>
+                      {GROUPS.find((g) => g.id === data.groupBy)?.label}
+                    </th>
+                    <th className={tableHeadClass}>Trades</th>
+                    <th className={tableHeadClass}>Resultado</th>
+                    <th className={tableHeadClass}>Taxa de acerto</th>
+                    <th className={tableHeadClass}>Payoff</th>
+                    <th className={tableHeadClass}>Fator de lucro</th>
+                    <th className={tableHeadClass}>Expectativa</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.groups.map((g) => (
+                    <tr key={g.key} className="border-t border-white/[0.05]">
+                      <td className="py-2 pr-3">
+                        {g.key === NO_SETUP ? <span className="text-faint">{g.key}</span> : g.key}
+                      </td>
+                      <td className="stat py-2 pr-3 font-mono text-xs">{g.summary.trades}</td>
+                      <td
+                        className={cn("stat py-2 pr-3 font-mono text-xs", moneyTone(g.summary.net))}
+                      >
+                        {fmtMoney(g.summary.net, true)}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <EstimateInline
+                          facts={{
+                            estimate: g.summary.winRate?.estimate ?? null,
+                            ci95: g.summary.winRate?.ci95 ?? null,
+                            n: g.summary.trades,
+                            lowSample: g.summary.winRate?.lowSample ?? false,
+                          }}
+                        />
+                      </td>
+                      <td className="stat py-2 pr-3 font-mono text-xs">
+                        {fmtNumber(g.summary.payoff)}
+                      </td>
+                      <td className="stat py-2 pr-3 font-mono text-xs">
+                        {fmtNumber(g.summary.profitFactor)}
+                      </td>
+                      <td
+                        className={cn(
+                          "stat py-2 pr-3 font-mono text-xs",
+                          moneyTone(g.summary.expectancy),
+                        )}
+                      >
+                        {fmtMoney(g.summary.expectancy, true)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="mt-3 text-xs text-faint">
+                Com poucos trades o intervalo da taxa de acerto é largo: compare os intervalos, não
+                só os percentuais.
+              </p>
+            </div>
+          </Panel>
+
+          {trip ? (
+            <TripDetail
+              trip={trip}
+              settings={data.settings}
+              onClose={() => setSelected(null)}
+              onSaved={view.reload}
+            />
+          ) : null}
+
+          <Panel className="mt-4">
+            <PanelHeader>
+              {data.trips.length} trades · clique em um para ver o gráfico e anotar
+            </PanelHeader>
+            <div className="overflow-x-auto p-4">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr>
+                    <th className={tableHeadClass}>Data</th>
+                    <th className={tableHeadClass}>Horário</th>
+                    <th className={tableHeadClass}>Ativo</th>
+                    <th className={tableHeadClass}>Lado</th>
+                    <th className={tableHeadClass}>Qtd</th>
+                    <th className={tableHeadClass}>Entrada</th>
+                    <th className={tableHeadClass}>Saída</th>
+                    <th className={tableHeadClass}>Pontos</th>
+                    <th className={tableHeadClass}>Resultado</th>
+                    <th className={tableHeadClass}>Contra / a favor</th>
+                    <th className={tableHeadClass}>Setup</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {trips.map((t) => (
+                    <tr
+                      key={t.id}
+                      onClick={() => setSelected(t.id === selected ? null : t.id)}
+                      className={cn(
+                        "cursor-pointer border-t border-white/[0.05] hover:bg-white/[0.03]",
+                        t.id === selected && "bg-white/[0.05]",
+                      )}
+                    >
+                      <td className="stat py-2 pr-3 font-mono text-xs">{fmtDate(t.tradeDate)}</td>
+                      <td className="stat py-2 pr-3 font-mono text-xs">
+                        {clock(t.entryAt, tz)}–{clock(t.exitAt, tz)}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-xs">{t.symbol}</td>
+                      <td className="py-2 pr-3">
+                        <Badge tone={t.direction === "long" ? "green" : "red"}>
+                          {t.direction === "long" ? "compra" : "venda"}
+                        </Badge>
+                      </td>
+                      <td className="stat py-2 pr-3 font-mono text-xs">{t.quantity}</td>
+                      <td className="stat py-2 pr-3 font-mono text-xs">{fmtPrice(t.avgEntry)}</td>
+                      <td className="stat py-2 pr-3 font-mono text-xs">{fmtPrice(t.avgExit)}</td>
+                      <td className={cn("stat py-2 pr-3 font-mono text-xs", moneyTone(t.points))}>
+                        {fmtNumber(t.points, 1)}
+                      </td>
+                      <td className={cn("stat py-2 pr-3 font-mono text-xs", moneyTone(t.netPnl))}>
+                        {t.status === "open" ? (
+                          <Badge tone="warn">aberto</Badge>
+                        ) : (
+                          fmtMoney(t.netPnl, true)
+                        )}
+                      </td>
+                      <td className="stat py-2 pr-3 font-mono text-xs text-muted-foreground">
+                        {t.mae === null ? "—" : `${fmtNumber(t.mae, 0)} / ${fmtNumber(t.mfe, 0)}`}
+                      </td>
+                      <td className="py-2 pr-3 text-xs">
+                        {t.note?.setup ?? <span className="text-faint">—</span>}
+                        {t.note?.tags && t.note.tags.length > 0 ? (
+                          <span className="ml-1.5 text-faint">· {t.note.tags.join(", ")}</span>
+                        ) : null}
+                        {t.note?.notes ? <span className="ml-1.5 text-faint">✎</span> : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Panel>
+          <p className="mt-4 text-xs text-faint">
+            Seus resultados passados, com o tamanho da amostra. Não são previsão nem recomendação.
+          </p>
+        </>
+      ) : null}
+    </div>
+  );
+}

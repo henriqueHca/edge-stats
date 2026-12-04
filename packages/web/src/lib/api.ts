@@ -6,6 +6,12 @@
 */
 import type {
   FreshnessReport,
+  JournalGroupBy,
+  JournalSettings,
+  JournalView,
+  MultiplierCheck,
+  TripBarsResult,
+  TripNote,
   LiveSetupState,
   Preset,
   PresetRunRequest,
@@ -19,6 +25,17 @@ import type {
 } from "@luxalgo/edge-stats";
 
 export type {
+  DayResult,
+  EquityPoint,
+  GroupSummary,
+  JournalGroupBy,
+  JournalSettings,
+  JournalSummary,
+  JournalTrip,
+  JournalView,
+  TripBar,
+  TripBarsResult,
+  TripNote,
   DistributionSummary,
   FreshnessReport,
   GroupResult,
@@ -121,6 +138,40 @@ function post<T>(path: string, payload: unknown, signal?: AbortSignal): Promise<
   );
 }
 
+function put<T>(path: string, payload: unknown, signal?: AbortSignal): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    signal,
+  );
+}
+
+export interface JournalQuery {
+  from?: string;
+  to?: string;
+  symbol?: string;
+  setup?: string;
+  direction?: "long" | "short";
+  tag?: string;
+  by?: JournalGroupBy;
+}
+
+export interface JournalImportResult {
+  added: number;
+  duplicates: number;
+  total: number;
+  symbols: string[];
+  layout: "fills" | "round-trips";
+  columns: Record<string, string>;
+  skipped: { line: number; reason: string }[];
+  multipliers: MultiplierCheck[];
+  taggedDays: number | null;
+}
+
 export const api = {
   health: (signal?: AbortSignal) => get<HealthResponse>("/api/health", signal),
   registry: (signal?: AbortSignal) =>
@@ -136,6 +187,25 @@ export const api = {
     post<PresetRunResult>("/api/preset", body, signal),
   sessions: (ids: string[], signal?: AbortSignal) =>
     post<{ sessions: SessionDetail[] }>("/api/sessions", { ids }, signal),
+  journal: (q: JournalQuery, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(q))
+      if (v !== undefined && v !== "") params.set(k, String(v));
+    const qs = params.toString();
+    return get<JournalView>(`/api/journal${qs ? `?${qs}` : ""}`, signal);
+  },
+  journalTripBars: (id: string, signal?: AbortSignal) =>
+    get<TripBarsResult>(`/api/journal/trips/${encodeURIComponent(id)}/bars`, signal),
+  saveTripNote: (id: string, note: TripNote) =>
+    put<{ note: TripNote | null }>(`/api/journal/trips/${encodeURIComponent(id)}/note`, note),
+  saveJournalSettings: (patch: Partial<JournalSettings>) =>
+    put<{ settings: JournalSettings }>("/api/journal/settings", patch),
+  journalImport: (body: {
+    csv: string;
+    filename: string;
+    decimal?: "," | ".";
+    monthFirst?: boolean;
+  }) => post<JournalImportResult>("/api/journal/import", body),
   /** One session's bars and derived levels for the session view; `context` = pre-session bars (0-240). */
   sessionBars: (sessionId: string, opts?: { context?: number }, signal?: AbortSignal) => {
     const q = opts?.context === undefined ? "" : `?context=${opts.context}`;

@@ -26,6 +26,13 @@ import { openContext } from "./context";
 import { runInit } from "./commands/init";
 import { runBench } from "./commands/bench";
 import { runTradesImport, runTradesStatus } from "./commands/trades";
+import {
+  runJournalConfig,
+  runJournalImport,
+  runJournalList,
+  runJournalNote,
+  runJournalStats,
+} from "./commands/journal";
 import { runLiveAlerts, runLiveOnce, runLiveReplay, runLiveWatch } from "./commands/live";
 import { startServer } from "./commands/serve";
 import { fail, pct, renderResult } from "./render";
@@ -298,6 +305,203 @@ trades
     const ctx = await openContext(dirOpt());
     try {
       runTradesStatus(ctx);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
+const GROUP_BY = ["setup", "symbol", "direction", "weekday", "hour", "tag"] as const;
+
+interface JournalFilterOpts {
+  from?: string;
+  to?: string;
+  symbol?: string;
+  setup?: string;
+  side?: string;
+  tag?: string;
+}
+
+function journalFilter(opts: JournalFilterOpts): Parameters<typeof runJournalStats>[1] {
+  const out: Parameters<typeof runJournalStats>[1] = {};
+  if (opts.from !== undefined) out.from = opts.from;
+  if (opts.to !== undefined) out.to = opts.to;
+  if (opts.symbol !== undefined) out.symbol = opts.symbol.toUpperCase();
+  if (opts.setup !== undefined) out.setup = opts.setup;
+  if (opts.tag !== undefined) out.tag = opts.tag;
+  if (opts.side !== undefined) {
+    const side = opts.side.toLowerCase();
+    if (side !== "long" && side !== "short") fail("--side wants long or short");
+    out.direction = side;
+  }
+  return out;
+}
+
+function withJournalFilters(cmd: Command): Command {
+  return cmd
+    .option("--from <date>", "first trade date (YYYY-MM-DD)")
+    .option("--to <date>", "last trade date (YYYY-MM-DD)")
+    .option("--symbol <sym>", "journal symbol (WIN, WDO, …)")
+    .option("--setup <name>", "only trades with this setup")
+    .option("--side <side>", "long or short")
+    .option("--tag <tag>", "only trades carrying this tag");
+}
+
+const journal = program
+  .command("journal")
+  .description("trade journal: your round trips, results, setups and notes");
+
+journal
+  .command("import <file>")
+  .description("import fills (or a round-trip report) from a statement CSV")
+  .option("--map <FROM=TO...>", "map statement symbols to journal symbols", collectPairs, [])
+  .option("--tz <zone>", "zone for timestamps without an offset (default: journal setting)")
+  .option("--decimal <mark>", "decimal mark: , or . (default: , for ;-separated files)")
+  .option("--month-first", "dates are mm/dd/yyyy instead of dd/mm/yyyy")
+  .action(
+    async (
+      file: string,
+      opts: { map: string[]; tz?: string; decimal?: string; monthFirst?: boolean },
+    ) => {
+      const ctx = await openContext(dirOpt());
+      try {
+        const map: Record<string, string> = {};
+        for (const [k, v] of opts.map.map(splitPair)) map[k.toUpperCase()] = v;
+        if (opts.decimal !== undefined && opts.decimal !== "," && opts.decimal !== ".") {
+          fail("--decimal wants , or .");
+        }
+        await runJournalImport(ctx, {
+          file,
+          map,
+          ...(opts.tz !== undefined ? { timeZone: opts.tz } : {}),
+          ...(opts.decimal !== undefined ? { decimal: opts.decimal as "," | "." } : {}),
+          ...(opts.monthFirst === true ? { monthFirst: true } : {}),
+        });
+      } catch (err) {
+        handleError(err);
+      } finally {
+        await ctx.store.close();
+      }
+    },
+  );
+
+withJournalFilters(
+  journal
+    .command("list")
+    .description("list round trips with entry, exit, points, result and setup")
+    .option("--limit <n>", "show the last N trades", "30"),
+).action(async (opts: JournalFilterOpts & { limit: string }) => {
+  const ctx = await openContext(dirOpt());
+  try {
+    const limit = Number(opts.limit);
+    if (!Number.isInteger(limit) || limit <= 0) fail("--limit wants a positive integer");
+    await runJournalList(ctx, { ...journalFilter(opts), limit });
+  } catch (err) {
+    handleError(err);
+  } finally {
+    await ctx.store.close();
+  }
+});
+
+withJournalFilters(
+  journal
+    .command("stats", { isDefault: true })
+    .description("performance summary, optionally broken down")
+    .option("--by <dim>", `break down by ${GROUP_BY.join(" | ")}`),
+).action(async (opts: JournalFilterOpts & { by?: string }) => {
+  const ctx = await openContext(dirOpt());
+  try {
+    if (opts.by !== undefined && !(GROUP_BY as readonly string[]).includes(opts.by)) {
+      fail(`--by wants one of ${GROUP_BY.join(", ")}`);
+    }
+    await runJournalStats(ctx, {
+      ...journalFilter(opts),
+      ...(opts.by !== undefined ? { groupBy: opts.by as (typeof GROUP_BY)[number] } : {}),
+    });
+  } catch (err) {
+    handleError(err);
+  } finally {
+    await ctx.store.close();
+  }
+});
+
+journal
+  .command("note <id>")
+  .description("write the setup, tags, rating, planned stop or notes of one trade")
+  .option("--setup <name>", "setup (Rompimento, Consolidação, …)")
+  .option(
+    "--tag <tag...>",
+    "add tags (repeatable)",
+    (v: string, prev: string[]) => [...prev, v],
+    [],
+  )
+  .option("--note <text>", "free-text notes")
+  .option("--rating <1-5>", "execution quality, 1 to 5")
+  .option("--stop <points>", "planned risk in points (enables R multiples)")
+  .option("--clear", "start from an empty note")
+  .action(
+    async (
+      id: string,
+      opts: {
+        setup?: string;
+        tag: string[];
+        note?: string;
+        rating?: string;
+        stop?: string;
+        clear?: boolean;
+      },
+    ) => {
+      const ctx = await openContext(dirOpt());
+      try {
+        const rating = opts.rating === undefined ? undefined : Number(opts.rating);
+        if (rating !== undefined && !(Number.isInteger(rating) && rating >= 1 && rating <= 5)) {
+          fail("--rating wants an integer from 1 to 5");
+        }
+        const stop = opts.stop === undefined ? undefined : Number(opts.stop);
+        if (stop !== undefined && !(Number.isFinite(stop) && stop > 0)) {
+          fail("--stop wants a positive number of points");
+        }
+        await runJournalNote(ctx, id, {
+          tags: opts.tag,
+          ...(opts.setup !== undefined ? { setup: opts.setup } : {}),
+          ...(opts.note !== undefined ? { note: opts.note } : {}),
+          ...(rating !== undefined ? { rating } : {}),
+          ...(stop !== undefined ? { stop } : {}),
+          ...(opts.clear === true ? { clear: true } : {}),
+        });
+      } catch (err) {
+        handleError(err);
+      } finally {
+        await ctx.store.close();
+      }
+    },
+  );
+
+journal
+  .command("config")
+  .description("contract multipliers, per-contract costs and the journal time zone")
+  .option("--mult <SYM=N...>", "money per point per contract (WIN=0.2, WDO=10)", collectPairs, [])
+  .option("--fee <SYM=N...>", "cost per contract per side not in the statement", collectPairs, [])
+  .option("--tz <zone>", "IANA zone for trade dates and hours")
+  .action(async (opts: { mult: string[]; fee: string[]; tz?: string }) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      const toNums = (pairs: string[], flag: string, min: number) => {
+        const out: Record<string, number> = {};
+        for (const [k, v] of pairs.map(splitPair)) {
+          const n = Number(v);
+          if (!Number.isFinite(n) || n < min)
+            fail(`${flag} wants SYM=number ≥ ${min}, got '${k}=${v}'`);
+          out[k.toUpperCase()] = n;
+        }
+        return out;
+      };
+      runJournalConfig(ctx, {
+        mult: toNums(opts.mult, "--mult", Number.MIN_VALUE),
+        fee: toNums(opts.fee, "--fee", 0),
+        ...(opts.tz !== undefined ? { timeZone: opts.tz } : {}),
+      });
+    } catch (err) {
+      handleError(err);
     } finally {
       await ctx.store.close();
     }
