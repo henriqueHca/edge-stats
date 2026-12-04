@@ -21,6 +21,7 @@ Built-in windows by asset class (all overridable per symbol in
 | equity      | `rth`                               | 09:30–16:00 America/New_York               |
 | future      | `rth`                               | 09:30–16:00 America/New_York               |
 | future      | `globex`                            | 18:00 (prior day) – 17:00 America/New_York |
+| future (B3) | `rth`                               | 09:00–18:30 America/Sao_Paulo              |
 | crypto      | `utc`                               | 00:00–24:00 UTC, seven days a week         |
 | crypto      | `ny`                                | 09:30–16:00 America/New_York               |
 | forex       | `sydney`/`tokyo`/`london`/`newyork` | standard UTC windows, user-overridable     |
@@ -47,7 +48,8 @@ coverage horizon; CI regenerates them from `scripts/gen-holidays.mjs` and
 fails on drift, and a freshness check reds as horizons approach.
 
 - Holidays remove the trade date entirely.
-- Half days truncate the session end to the published early close, and the
+- Half days truncate the session end to the published early close (or, for
+  an entry with `open`, push the start to the published late open), and the
   session is flagged (`halfDay` is a queryable field — exclude or isolate
   shortened sessions explicitly).
 - One-off closures (weather, mourning days) are explicit entries with
@@ -59,6 +61,54 @@ New Year's/Good Friday/Christmas, 13:00 ET halts on the other US
 holidays); product groups with materially different schedules need their
 own calendar file. Exact halt minutes vary by product and year — verify
 against the exchange before extending coverage.
+
+## B3 (Brazil)
+
+Futures default to the CME calendar; a B3 contract opts into the B3
+calendar and session with `"exchange": "B3"`:
+
+```json
+{
+  "symbol": "WIN",
+  "adapter": "csv",
+  "assetClass": "future",
+  "exchange": "B3",
+  "sessions": {
+    "rth": { "start": "09:00", "end": "18:25", "tz": "America/Sao_Paulo", "overnight": false }
+  },
+  "adapterOptions": {
+    "path": "bars/win/",
+    "tsUnit": "iso",
+    "mapping": {
+      "ts": "time",
+      "open": "open",
+      "high": "high",
+      "low": "low",
+      "close": "close",
+      "volume": "volume",
+      "contract": "contract"
+    }
+  }
+}
+```
+
+- `data/holidays/b3.json` carries the non-trading days: national holidays,
+  the São Paulo municipal and state holidays the exchange observed through
+  2021 (25 January, 9 July, 20 November — the last one national again from
+  2024), Christmas Eve, and the last business day of the year. A holiday on
+  a weekend is dropped; B3 has no observation shift.
+- Ash Wednesday is a **late open**: the entry carries `open: "13:00"`
+  instead of `close`, the session start moves to 13:00 Brasília time, and
+  the session is flagged `halfDay` like any shortened session. Opening-range
+  and initial-balance features on that day are measured from 13:00.
+- The built-in `rth` window is 09:00–18:30 America/Sao_Paulo. Trading
+  hours differ by contract and have changed over the years (and used to
+  shift with daylight time), so check the contract's current hours with B3
+  and override `sessions` per symbol as above. A session is only `complete`
+  when its bars reach the window's end (15-minute grace), so history
+  recorded under an earlier close needs a window that ends at that close —
+  define a second session key for it rather than stretching one window.
+- Shortened or shifted sessions on World Cup match days are not modeled.
 
 ## Completeness
 
