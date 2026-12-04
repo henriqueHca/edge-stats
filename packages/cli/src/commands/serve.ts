@@ -15,6 +15,7 @@ import {
   QueryError,
   SESSION_BARS_MAX_CONTEXT,
   buildJournalView,
+  checkReportedMultipliers,
   describeRegistry,
   freshness,
   getSessionBars,
@@ -254,6 +255,12 @@ export function buildApp(ctx: CliContext): Hono {
       storeSymbols: ctx.config.symbols.map((s) => s.symbol),
       map: body.map ?? {},
     });
+    const multipliers = checkReportedMultipliers(
+      ctx.dataDir,
+      parsed.reported,
+      ctx.config.symbols.map((s) => s.symbol),
+      body.map ?? {},
+    );
     const result = importJournalFills(ctx.dataDir, fills);
     const taggedDays =
       fills.length > 0 ? await refreshTradeTagsFromJournal(ctx.store, ctx.config) : null;
@@ -262,6 +269,7 @@ export function buildApp(ctx: CliContext): Hono {
       layout: parsed.layout,
       columns: parsed.columns,
       skipped: parsed.skipped,
+      multipliers,
       taggedDays,
     });
   });

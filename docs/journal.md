@@ -40,6 +40,27 @@ default). Rows that cannot be read are listed with their line number and
 reason. Files that are not UTF-8 (Windows-1252) are handled by the
 dashboard upload.
 
+### Profit operations report
+
+Profit's operations report (`Ativo;Abertura;Fechamento;Tempo Operação;Qtd
+Compra;Qtd Venda;Lado;Preço Compra;Preço Venda;…;Res. Operação;…;Comissões;Total`,
+Windows-1252, a few preamble lines) imports as is, and is the recommended
+source: it has entry and exit times. Brokerage notes (notas de corretagem)
+have no times, so trades within a day cannot be ordered from them.
+
+- Entry and exit are printed to the minute but the holding time to the
+  second; when entry + `Tempo Operação` falls inside the printed exit
+  minute, it becomes the exit time.
+- Positions still open (no `Fechamento`) are skipped and listed.
+- Each operation's `Res. Operação` is checked against the journal's
+  multiplier for its symbol. When three in four operations agree and you
+  have not set a multiplier, the report's is adopted and saved; a setting
+  that disagrees is kept and flagged. This is how the defaults below were
+  confirmed.
+- Profit's report lists `Comissões` as 0 for most brokers: set your real
+  per-contract cost with `edgestats journal config --fee WIN=… --fee WDO=…`
+  or the page's settings.
+
 Re-importing the same file adds nothing: a fill's id hashes its content and
 its position among identical fills. Import overlapping statements freely.
 
@@ -57,7 +78,7 @@ history of the mini index read as one symbol. `--map FROM=TO` overrides it.
 - Result = direction × (exit value − entry value) × multiplier − fees,
   where fees are the statement's plus the configured cost per contract per
   side. Multipliers default to the B3 contracts (WIN 0.20, IND 1, WDO 10,
-  DOL 50, BIT 0.1 per point; confirm against B3) and to 1 elsewhere.
+  DOL 50, BIT 0.01 per point) and to 1 elsewhere.
 - The trade date comes from the store's session calendar when the symbol is
   configured (so `"exchange": "B3"` applies), otherwise the entry's local
   date.

@@ -9,6 +9,8 @@ import { basename } from "node:path";
 import pc from "picocolors";
 import {
   buildJournalView,
+  checkReportedMultipliers,
+  decodeStatement,
   importJournalFills,
   loadJournal,
   parseFillsCsv,
@@ -37,7 +39,7 @@ export interface JournalImportOptions {
 
 export async function runJournalImport(ctx: CliContext, opts: JournalImportOptions): Promise<void> {
   const { settings } = loadJournal(ctx.dataDir);
-  const text = readFileSync(opts.file, "utf8");
+  const text = decodeStatement(readFileSync(opts.file));
   let parsed: ReturnType<typeof parseFillsCsv>;
   try {
     parsed = parseFillsCsv(text, {
@@ -54,6 +56,12 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
     map: opts.map,
   });
   if (fills.length === 0) fail(`no fills read from ${opts.file}`);
+  const checks = checkReportedMultipliers(
+    ctx.dataDir,
+    parsed.reported,
+    ctx.config.symbols.map((s) => s.symbol),
+    opts.map,
+  );
   const result = importJournalFills(ctx.dataDir, fills);
   const tagged = await refreshTradeTagsFromJournal(ctx.store, ctx.config);
 
@@ -79,6 +87,33 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
     }
     if (parsed.skipped.length > 10)
       console.log(pc.yellow(`    … ${parsed.skipped.length - 10} more`));
+  }
+  for (const c of checks) {
+    if (c.status === "ok") {
+      console.log(
+        pc.dim(
+          `  ${c.symbol}: ${c.configured} per point matches the report (${c.rows} operations)`,
+        ),
+      );
+    } else if (c.status === "adopted") {
+      console.log(
+        pc.yellow(
+          `  ${c.symbol}: the report prices ${c.implied} per point (default was ${c.configured}); saved to the journal settings`,
+        ),
+      );
+    } else if (c.status === "mismatch") {
+      console.log(
+        pc.yellow(
+          `  ${c.symbol}: the report implies ${c.implied} per point but your setting is ${c.configured}; kept yours (edgestats journal config --mult ${c.symbol}=${c.implied} to change)`,
+        ),
+      );
+    } else {
+      console.log(
+        pc.yellow(
+          `  ${c.symbol}: the report's results do not imply one multiplier; check the setting`,
+        ),
+      );
+    }
   }
   if (tagged !== null) {
     console.log(
@@ -276,7 +311,7 @@ export function runJournalConfig(
   const symbols = Object.keys(next.contracts);
   if (symbols.length === 0) {
     console.log(
-      pc.dim("  contracts: B3 defaults (WIN 0.20, WDO 10, IND 1, DOL 50, BIT 0.10 per point)"),
+      pc.dim("  contracts: B3 defaults (WIN 0.20, WDO 10, IND 1, DOL 50, BIT 0.01 per point)"),
     );
   }
   for (const sym of symbols) {

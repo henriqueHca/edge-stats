@@ -72,7 +72,7 @@ export const B3_CONTRACT_DEFAULTS: Record<string, ContractSettings> = {
   IND: { multiplier: 1 },
   WDO: { multiplier: 10 },
   DOL: { multiplier: 50 },
-  BIT: { multiplier: 0.1 },
+  BIT: { multiplier: 0.01 },
 };
 
 export const DEFAULT_SETUPS = [

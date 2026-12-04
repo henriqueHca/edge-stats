@@ -57,6 +57,18 @@ const GROUPS: { id: JournalGroupBy; label: string }[] = [
 
 const NO_SETUP = "(sem setup)";
 
+/** The importer's skip reasons (fixed strings in core), for the Portuguese page. */
+const SKIP_REASONS_PT: Record<string, string> = {
+  "position still open (no exit time)": "posição ainda aberta",
+  "no symbol (summary or blank row)": "linha de total ou em branco",
+  "no executed quantity": "sem quantidade executada",
+  "no quantity": "sem quantidade",
+  "no valid price": "sem preço válido",
+  "entry or exit time not recognized": "horário de entrada ou saída não reconhecido",
+  "entry side (C/V) missing: cannot tell a long from a short": "sem o lado (C/V) da entrada",
+  "entry or exit price missing (position still open?)": "sem preço de entrada ou saída",
+};
+
 function fmtNumber(x: number | null, digits = 2): string {
   if (x === null) return "—";
   return x.toLocaleString("pt-BR", { maximumFractionDigits: digits });
@@ -96,8 +108,12 @@ function ImportButton({ onDone }: { onDone: (r: JournalImportResult) => void }) 
     try {
       // Statements from Brazilian platforms are often Windows-1252, not UTF-8.
       const buf = await file.arrayBuffer();
-      let text = new TextDecoder("utf-8").decode(buf);
-      if (text.includes("�")) text = new TextDecoder("windows-1252").decode(buf);
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      } catch {
+        text = new TextDecoder("windows-1252").decode(buf);
+      }
       onDone(await api.journalImport({ csv: text, filename: file.name }));
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
@@ -144,12 +160,31 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
               .map(([k, v]) => `${k} = "${v}"`)
               .join(" · ")}
           </div>
+          {result.multipliers.length > 0 ? (
+            <div className="mt-2 space-y-0.5 text-xs">
+              {result.multipliers.map((m) => (
+                <div
+                  key={m.symbol}
+                  className={m.status === "ok" ? "text-muted-foreground" : "text-warning"}
+                >
+                  {m.symbol}:{" "}
+                  {m.status === "ok"
+                    ? `R$ ${fmtNumber(m.configured, 4)} por ponto confere com o resultado do relatório (${m.rows} operações)`
+                    : m.status === "adopted"
+                      ? `o relatório usa R$ ${fmtNumber(m.implied, 4)} por ponto (o padrão era ${fmtNumber(m.configured, 4)}); valor salvo na configuração`
+                      : m.status === "mismatch"
+                        ? `o relatório indica R$ ${fmtNumber(m.implied, 4)} por ponto, mas sua configuração diz ${fmtNumber(m.configured, 4)}; mantive a sua`
+                        : "os resultados do relatório não indicam um valor de ponto único; confira a configuração"}
+                </div>
+              ))}
+            </div>
+          ) : null}
           {result.skipped.length > 0 ? (
             <div className="mt-2 text-xs text-warning">
               {result.skipped.length} linha(s) ignorada(s):{" "}
               {result.skipped
                 .slice(0, 5)
-                .map((s) => `linha ${s.line} (${s.reason})`)
+                .map((s) => `linha ${s.line} (${SKIP_REASONS_PT[s.reason] ?? s.reason})`)
                 .join("; ")}
               {result.skipped.length > 5 ? "; …" : ""}
             </div>
@@ -588,9 +623,10 @@ function SettingsPanel({
     <Panel className="mt-6 p-4">
       <SectionLabel>Configuração dos contratos</SectionLabel>
       <p className="mt-2 max-w-3xl text-xs leading-relaxed text-muted-foreground">
-        Valor do ponto por contrato (WIN R$0,20 · WDO R$10 · BIT 0,1 BTC por contrato, preço em R$
-        por BTC; confira na B3) e custo por contrato por lado (corretagem + emolumentos) que não
-        venha no extrato. Em branco usa o padrão. Alterar aqui recalcula todo o histórico.
+        Valor do ponto por contrato (WIN R$0,20 · WDO R$10 · BIT R$0,01; quando o extrato é um
+        relatório de operações do Profit, o valor é conferido com o resultado dele) e custo por
+        contrato por lado (corretagem + emolumentos) que não venha no extrato. Em branco usa o
+        padrão. Alterar aqui recalcula todo o histórico.
       </p>
       <table className="mt-3 text-sm">
         <thead>

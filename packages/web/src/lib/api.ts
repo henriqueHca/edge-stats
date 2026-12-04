@@ -9,6 +9,7 @@ import type {
   JournalGroupBy,
   JournalSettings,
   JournalView,
+  MultiplierCheck,
   TripBarsResult,
   TripNote,
   LiveSetupState,
@@ -167,6 +168,7 @@ export interface JournalImportResult {
   layout: "fills" | "round-trips";
   columns: Record<string, string>;
   skipped: { line: number; reason: string }[];
+  multipliers: MultiplierCheck[];
   taggedDays: number | null;
 }
 

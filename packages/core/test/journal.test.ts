@@ -9,6 +9,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildRoundTrips,
+  checkReportedMultipliers,
+  decodeStatement,
+  parseDuration,
   defaultJournalSettings,
   groupSummaries,
   importJournalFills,
@@ -375,5 +378,81 @@ describe("persistence", () => {
     expect(JSON.parse(readFileSync(join(dir, "journal", "fills.json"), "utf8")).fills).toHaveLength(
       2,
     );
+  });
+});
+
+describe("Profit operations report (anonymized real export)", () => {
+  // Windows-1252, CRLF, a preamble, one row per closed operation, open
+  // positions at the end, entry/exit to the minute and holding time to the second.
+  const bytes = readFileSync(join(import.meta.dirname, "fixtures", "profit-operacoes.csv"));
+  const parsed = parseFillsCsv(decodeStatement(bytes));
+
+  it("decodes Windows-1252 and finds the header under the preamble", () => {
+    expect(decodeStatement(bytes)).toContain("Preço Compra");
+    expect(decodeStatement(new TextEncoder().encode("\uFEFFPreço"))).toBe("Preço");
+    expect(parsed.layout).toBe("round-trips");
+    expect(parsed.columns).toMatchObject({
+      buyPrice: "Preço Compra",
+      sellPrice: "Preço Venda",
+      tripQuantity: "Qtd Compra",
+      duration: "Tempo Operação",
+      reportedResult: "Res. Operação",
+      fee: "Comissões",
+    });
+    expect(parsed.skipped).toEqual([{ line: 16, reason: "position still open (no exit time)" }]);
+    expect(parsed.reported).toHaveLength(10);
+  });
+
+  it("rebuilds every operation as one trade with the report's own result", () => {
+    const trips = buildRoundTrips(
+      toJournalFills(parsed.fills, { source: "profit", storeSymbols: [] }),
+      settings,
+    );
+    expect(trips).toHaveLength(10);
+    for (const r of parsed.reported) {
+      const t = trips.find((x) => x.entryAt === r.entryAt && x.rawSymbols.includes(r.symbol));
+      expect(t, `${r.symbol} ${r.entryAt}`).toBeDefined();
+      expect(t?.exitAt).toBe(r.exitAt);
+      expect(t?.grossPnl).toBeCloseTo(r.result, 1);
+    }
+    // 13:58 → 13:58 held 18s: the exit is refined to the second.
+    const quick = trips.find((t) => t.entryAt === "2026-12-01T16:58:00.000Z");
+    expect(quick?.exitAt).toBe("2026-12-01T16:58:18.000Z");
+    expect(quick?.durationMin).toBeCloseTo(0.3);
+    // Back-to-back operations sharing a minute stay separate trades.
+    expect(trips.filter((t) => t.symbol === "WDO" && t.tradeDate === "2026-12-02")).toHaveLength(2);
+    expect(trips.filter((t) => t.symbol === "WIN" && t.tradeDate === "2026-12-04")).toHaveLength(2);
+  });
+
+  it("checks the contract multipliers against the report and adopts what it proves", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-profit-"));
+    const checks = checkReportedMultipliers(dir, parsed.reported, []);
+    expect(checks.map((c) => [c.symbol, c.status, c.implied])).toEqual([
+      ["BIT", "ok", 0.01],
+      ["RBRR11", "ok", 1],
+      ["WDO", "ok", 10],
+      ["WIN", "ok", 0.2],
+    ]);
+
+    saveJournalSettings(dir, { contracts: { WIN: { multiplier: 0.5 } } });
+    // The first row is a 10-lot short that lost 185 points: at 5 per point, -9,250.
+    const odd = { ...parsed.reported[0]!, symbol: "XYZ", result: -5 * 185 * 10 };
+    const again = checkReportedMultipliers(dir, [...parsed.reported, odd], []);
+    expect(again.find((c) => c.symbol === "WIN")?.status).toBe("mismatch");
+    expect(again.find((c) => c.symbol === "XYZ")).toMatchObject({ status: "adopted", implied: 5 });
+    expect(loadJournal(dir).settings.contracts).toEqual({
+      WIN: { multiplier: 0.5 },
+      XYZ: { multiplier: 5 },
+    });
+  });
+
+  it("parses holding times as reports print them", () => {
+    expect(parseDuration("1min26s")).toBe(86_000);
+    expect(parseDuration("18s")).toBe(18_000);
+    expect(parseDuration("2h27min40s")).toBe((2 * 3600 + 27 * 60 + 40) * 1000);
+    expect(parseDuration("1h1min")).toBe(3_660_000);
+    expect(parseDuration("3m27d8h")).toBe((90 + 27) * 86_400_000 + 8 * 3_600_000);
+    expect(parseDuration(" - ")).toBeNull();
+    expect(parseDuration("soon")).toBeNull();
   });
 });

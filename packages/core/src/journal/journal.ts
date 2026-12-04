@@ -26,6 +26,7 @@ import type { Store } from "../store/store";
 import { sqlNum, sqlPath, sqlStr } from "../util/sql";
 import { asNum, asStr } from "../util/values";
 import { buildTradeTags, writeTradeTags, type TradeFill } from "../trades";
+import type { ReportedTrip } from "./csv";
 import {
   buildRoundTrips,
   contractFor,
@@ -34,6 +35,7 @@ import {
   equityCurve,
   filterTrips,
   groupSummaries,
+  journalSymbol,
   setupOf,
   summarize,
   withNotes,
@@ -448,4 +450,73 @@ export async function refreshTradeTagsFromJournal(
   if (result.counts.tagged === 0) return null;
   await writeTradeTags(store, result.events);
   return result.counts.tradedDays;
+}
+
+export interface MultiplierCheck {
+  symbol: string;
+  /** Multiplier the journal prices this symbol with before the import. */
+  configured: number;
+  /** True when the journal settings name it; false when it is a default. */
+  explicit: boolean;
+  /** The multiplier the report's own results imply, when its rows agree. */
+  implied: number | null;
+  /** Operations with a non-zero point result that the check used. */
+  rows: number;
+  /** "ok", "adopted" (default replaced by the report's), "mismatch" (your setting disagrees), "inconsistent" (rows disagree). */
+  status: "ok" | "adopted" | "mismatch" | "inconsistent";
+}
+
+function roundMultiplier(x: number): number {
+  return Number(x.toPrecision(3));
+}
+
+/**
+ * Check the journal's contract multipliers against a round-trip report's
+ * own results: result ÷ (points × contracts) per operation. When three in
+ * four rows of a symbol agree (within 1%) and the settings name no multiplier for
+ * it, the report's value is adopted and saved; a setting that disagrees is
+ * kept and flagged.
+ */
+export function checkReportedMultipliers(
+  dataDir: string,
+  reported: ReportedTrip[],
+  storeSymbols: Iterable<string>,
+  map: Record<string, string> = {},
+): MultiplierCheck[] {
+  const { settings } = loadJournal(dataDir);
+  const known = [...storeSymbols];
+  const bySymbol = new Map<string, number[]>();
+  for (const r of reported) {
+    const dir = r.direction === "long" ? 1 : -1;
+    const pointsTotal = dir * (r.exitPrice - r.entryPrice) * r.quantity;
+    if (Math.abs(pointsTotal) < 1e-9 || r.result === 0) continue;
+    const symbol = journalSymbol(r.symbol, known, map);
+    const list = bySymbol.get(symbol) ?? [];
+    list.push(r.result / pointsTotal);
+    bySymbol.set(symbol, list);
+  }
+  const checks: MultiplierCheck[] = [];
+  const adopt: Record<string, { multiplier: number }> = {};
+  for (const [symbol, ratios] of bySymbol) {
+    const sorted = [...ratios].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] ?? 0;
+    // Reports round averaged prices (5.590,67), which skews the ratio of a
+    // small-point operation; three in four rows agreeing is agreement.
+    const close = ratios.filter((x) => Math.abs(x - median) <= 0.01 * median).length;
+    const agree = median > 0 && close >= 0.75 * ratios.length;
+    const explicit = settings.contracts[symbol]?.multiplier !== undefined;
+    const configured = contractFor(settings, symbol).multiplier;
+    const implied = agree ? roundMultiplier(median) : null;
+    let status: MultiplierCheck["status"];
+    if (implied === null) status = "inconsistent";
+    else if (Math.abs(implied - configured) <= 0.01 * implied) status = "ok";
+    else if (explicit) status = "mismatch";
+    else {
+      status = "adopted";
+      adopt[symbol] = { multiplier: implied };
+    }
+    checks.push({ symbol, configured, explicit, implied, rows: ratios.length, status });
+  }
+  if (Object.keys(adopt).length > 0) saveJournalSettings(dataDir, { contracts: adopt });
+  return checks.sort((a, b) => a.symbol.localeCompare(b.symbol));
 }

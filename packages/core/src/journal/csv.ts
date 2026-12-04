@@ -40,9 +40,28 @@ export interface SkippedRow {
   reason: string;
 }
 
+/**
+ * One closed operation as a round-trip report states it, kept so the import
+ * can check its own pricing against the platform's: the report's result
+ * divided by the points traded is the contract multiplier it used.
+ */
+export interface ReportedTrip {
+  symbol: string;
+  direction: "long" | "short";
+  quantity: number;
+  entryPrice: number;
+  exitPrice: number;
+  entryAt: string;
+  exitAt: string;
+  /** The report's result for the operation, in money (before costs it does not list). */
+  result: number;
+}
+
 export interface ParsedFills {
   layout: "fills" | "round-trips";
   fills: TradeFill[];
+  /** Round-trip layout only: each operation with the result the report printed, when it has one. */
+  reported: ReportedTrip[];
   skipped: SkippedRow[];
   /** Which header each logical column was read from, for the import report. */
   columns: Record<string, string>;
@@ -160,6 +179,16 @@ const ALIASES = {
   entryPrice: ["preco entrada", "preco de entrada", "entry price", "open price"],
   exitPrice: ["preco saida", "preco de saida", "exit price", "close price"],
   tripQuantity: ["qtd compra", "qtd", "qtde", "quantidade", "contratos", "qty", "quantity", "size"],
+  duration: ["tempo operacao", "duracao", "tempo", "duration", "holding time"],
+  reportedResult: [
+    "res operacao",
+    "resultado operacao",
+    "resultado",
+    "res bruto",
+    "gross pnl",
+    "pnl",
+    "profit",
+  ],
 } as const;
 
 type Column = keyof typeof ALIASES;
@@ -178,6 +207,9 @@ const FEE_PREFIXES = [
   "fee",
   "fees",
   "commission",
+  "commissions",
+  "comissao",
+  "comissoes",
 ];
 
 function findColumn(headers: string[], column: Column): number {
@@ -232,6 +264,65 @@ function detectDelimiter(lines: string[]): string {
   // Semicolon and tab first: a `;` file is full of decimal commas.
   for (const [d, n] of candidates) if (n >= lines.slice(0, 30).length && n > 0) return d;
   return candidates.reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+}
+
+/**
+ * Statement bytes to text. UTF-8 when the bytes are valid UTF-8 (a BOM is
+ * dropped), otherwise Windows-1252, the encoding Windows tools such as
+ * Profit and Excel save Brazilian CSVs in.
+ */
+export function decodeStatement(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
+  } catch {
+    return new TextDecoder("windows-1252").decode(bytes);
+  }
+}
+
+/**
+ * A holding time as reports print it, in milliseconds: "1min26s", "18s",
+ * "2h27min40s", "1h1min", "3m27d8h" (months as 30 days). Null when absent.
+ */
+export function parseDuration(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const s = raw.trim().toLowerCase().replace(/\s+/g, "");
+  if (s === "" || /^-+$/.test(s)) return null;
+  const re = /(\d+(?:[.,]\d+)?)(min|ms|h|d|m|s)/g;
+  let total = 0;
+  let consumed = 0;
+  for (const m of s.matchAll(re)) {
+    const n = Number((m[1] ?? "0").replace(",", "."));
+    const unit = m[2];
+    const ms =
+      unit === "s"
+        ? 1_000
+        : unit === "min"
+          ? 60_000
+          : unit === "h"
+            ? 3_600_000
+            : unit === "d"
+              ? 86_400_000
+              : unit === "m"
+                ? 30 * 86_400_000
+                : 1;
+    total += n * ms;
+    consumed += m[0].length;
+  }
+  return consumed === s.length && consumed > 0 ? total : null;
+}
+
+/**
+ * Reports often print entry and exit to the minute but the holding time to
+ * the second. When entry + holding time lands inside the printed exit
+ * minute, that is the more precise exit; otherwise the printed exit stands.
+ */
+function refineExit(entryAt: string, exitAt: string, durationMs: number | null): string {
+  if (durationMs === null) return exitAt;
+  const exitMs = Date.parse(exitAt);
+  if (exitMs % 60_000 !== 0) return exitAt;
+  const candidate = Date.parse(entryAt) + durationMs;
+  if (candidate >= exitMs && candidate < exitMs + 60_000) return new Date(candidate).toISOString();
+  return exitAt;
 }
 
 /** Parse a number in the file's convention; null when it is not one. */
@@ -337,6 +428,8 @@ function layoutFor(headers: string[]): Layout | null {
         entryPrice,
         exitPrice,
         tripQuantity,
+        duration: col("duration"),
+        reportedResult: col("reportedResult"),
       },
     };
   }
@@ -403,6 +496,7 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
   if (fees.length > 0) columns.fee = fees.map((i) => rawHeaders[i]).join(" + ");
 
   const fills: TradeFill[] = [];
+  const reported: ReportedTrip[] = [];
   const skipped: SkippedRow[] = [];
   const at = (cells: string[], idx: number | undefined) =>
     idx === undefined || idx < 0 ? undefined : cells[idx];
@@ -470,11 +564,17 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
       continue;
     }
     const entryAt = parseTimestamp(at(cells, c.entryTime), timeZone, dayFirst);
-    const exitAt = parseTimestamp(at(cells, c.exitTime), timeZone, dayFirst);
+    const exitRaw = at(cells, c.exitTime)?.trim() ?? "";
+    if (/^-*$/.test(exitRaw)) {
+      skip("position still open (no exit time)");
+      continue;
+    }
+    let exitAt = parseTimestamp(exitRaw, timeZone, dayFirst);
     if (entryAt === null || exitAt === null) {
       skip("entry or exit time not recognized");
       continue;
     }
+    exitAt = refineExit(entryAt, exitAt, parseDuration(at(cells, c.duration)));
     let entrySide = parseSide(at(cells, c.side));
     if (entrySide === null && c.side !== undefined && c.side < 0 && qty < 0) entrySide = "sell";
     if (entrySide === null) {
@@ -497,6 +597,19 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
       continue;
     }
     const quantity = Math.abs(qty);
+    const result = parseNumber(at(cells, c.reportedResult), decimal);
+    if (result !== null) {
+      reported.push({
+        symbol,
+        direction: entrySide === "buy" ? "long" : "short",
+        quantity,
+        entryPrice,
+        exitPrice,
+        entryAt,
+        exitAt,
+        result,
+      });
+    }
     const half = fee / 2;
     fills.push({
       symbol,
@@ -516,5 +629,14 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
     });
   }
 
-  return { layout: layout.layout, fills, skipped, columns, delimiter, decimal, contentHash };
+  return {
+    layout: layout.layout,
+    fills,
+    reported,
+    skipped,
+    columns,
+    delimiter,
+    decimal,
+    contentHash,
+  };
 }
