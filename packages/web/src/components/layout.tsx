@@ -29,6 +29,7 @@ const NAV = [
   { href: "/", label: "Reports", match: (p: string) => p === "/" || p.startsWith("/report/") },
   { href: "/builder", label: "Builder", match: (p: string) => p.startsWith("/builder") },
   { href: "/live", label: "Live", match: (p: string) => p.startsWith("/live") },
+  { href: "/journal", label: "Journal", match: (p: string) => p.startsWith("/journal") },
   { href: "/data", label: "Data", match: (p: string) => p.startsWith("/data") },
 ];
 
@@ -84,7 +85,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <Mark />
             <span className="text-[15px] font-medium tracking-tight">Edge Stats</span>
           </Link>
-          <nav className="flex items-center gap-1" aria-label="Primary">
+          <nav className="flex min-w-0 items-center gap-1 overflow-x-auto" aria-label="Primary">
             {NAV.map((item) => {
               const active = item.match(location);
               return (

@@ -75,6 +75,11 @@ export * from "./events";
 // trade tags (fills -> day tags; pure, broker-free)
 export * from "./trades";
 
+// trade journal (fills -> round trips -> performance; notes per trade)
+export * from "./journal/csv";
+export * from "./journal/trips";
+export * from "./journal/journal";
+
 // sync
 export { syncSymbols, freshness } from "./sync";
 export type { SyncOptions, SyncSummary, SymbolSyncSummary, FreshnessReport } from "./sync";

@@ -17,7 +17,9 @@ import {
   loadPresets,
   syncSymbols,
   type EdgeStatsConfig,
+  type JournalView,
   type QueryResult,
+  type TripBarsResult,
   type SessionBarsResult,
 } from "@luxalgo/edge-stats";
 import { buildApp } from "../src/commands/serve";
@@ -186,5 +188,126 @@ describe("GET /api/sessions/:sessionId/bars", () => {
     const none = await getJson<SessionBarsResult>(`/api/sessions/${id}/bars?context=0`);
     expect(none.status).toBe(200);
     expect(none.body.context).toMatchObject({ kind: "none", bars: [] });
+  });
+});
+
+describe("trade journal API", () => {
+  async function send(
+    method: string,
+    path: string,
+    payload: unknown,
+    headers: Record<string, string> = { "content-type": "application/json" },
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const res = await app.request(path, { method, headers, body: JSON.stringify(payload) });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  }
+
+  it("imports a statement, prices the trade and measures its excursion from the bars", async () => {
+    // Two real DEMO_FUT bars 30 minutes apart inside the 2024-01-10 RTH session.
+    const rows = await store.all(`
+      SELECT ts, low, high, close FROM bars
+      WHERE symbol = 'DEMO_FUT' AND ts >= ${Date.parse("2024-01-10T15:00:00Z")}
+        AND ts <= ${Date.parse("2024-01-10T15:30:00Z")}
+      ORDER BY ts
+    `);
+    expect(rows).toHaveLength(31);
+    const entry = rows[0]!;
+    const exit = rows[30]!;
+    const iso = (ms: unknown) => new Date(Number(ms) + 30_000).toISOString();
+    const csv = [
+      "symbol,side,quantity,price,executed at,commission",
+      `DEMO_FUT,buy,2,${Number(entry.close)},${iso(entry.ts)},1`,
+      `DEMO_FUT,sell,2,${Number(exit.close)},${iso(exit.ts)},1`,
+    ].join("\n");
+
+    const imported = await send("POST", "/api/journal/import", { csv, filename: "test.csv" });
+    expect(imported.status).toBe(200);
+    expect(imported.body).toMatchObject({
+      added: 2,
+      duplicates: 0,
+      layout: "fills",
+      taggedDays: 1,
+    });
+
+    const settings = await send("PUT", "/api/journal/settings", {
+      contracts: { DEMO_FUT: { multiplier: 50 } },
+    });
+    expect(settings.status).toBe(200);
+
+    const { status, body } = await getJson<JournalView>("/api/journal");
+    expect(status).toBe(200);
+    expect(body.trips).toHaveLength(1);
+    const trip = body.trips[0]!;
+    const points = Number(exit.close) - Number(entry.close);
+    expect(trip).toMatchObject({ symbol: "DEMO_FUT", direction: "long", tradeDate: "2024-01-10" });
+    expect(trip.points).toBeCloseTo(points);
+    expect(trip.netPnl).toBeCloseTo(points * 2 * 50 - 2);
+    // Every bar overlapping the holding period: the entry bar through the exit bar.
+    const lo = Math.min(...rows.map((r) => Number(r.low)));
+    const hi = Math.max(...rows.map((r) => Number(r.high)));
+    expect(trip.mfe).toBeCloseTo(hi - Number(entry.close));
+    expect(trip.mae).toBeCloseTo(Number(entry.close) - lo);
+    expect(body.summary.trades).toBe(1);
+
+    const bars = await getJson<TripBarsResult>(`/api/journal/trips/${trip.id}/bars`);
+    expect(bars.status).toBe(200);
+    // 30 minutes before a fill at hh:mm:30 → the first whole bar is 29 minutes before the entry bar.
+    expect(bars.body.bars[0]!.ts).toBe(Number(entry.ts) - 29 * 60_000);
+    expect(bars.body.bars.length).toBeGreaterThan(80);
+
+    const noted = await send("PUT", `/api/journal/trips/${trip.id}/note`, {
+      setup: "Rompimento",
+      tags: ["Seguiu o plano"],
+      rating: 4,
+    });
+    expect(noted.status).toBe(200);
+    const grouped = await getJson<JournalView>("/api/journal?by=setup&setup=Rompimento");
+    expect(grouped.body.trips).toHaveLength(1);
+    expect(grouped.body.groups.map((g) => g.key)).toEqual(["Rompimento"]);
+    expect(grouped.body.trips[0]!.note).toMatchObject({ setup: "Rompimento", rating: 4 });
+  });
+
+  it("refuses bad notes, unknown trades and unparseable statements", async () => {
+    const view = await getJson<JournalView>("/api/journal");
+    const id = view.body.trips[0]!.id;
+    expect((await send("PUT", `/api/journal/trips/${id}/note`, { rating: 9 })).status).toBe(400);
+    expect((await send("PUT", `/api/journal/trips/${id}/note`, { evil: 1 })).status).toBe(400);
+    expect((await send("PUT", "/api/journal/trips/nope/note", { setup: "x" })).status).toBe(404);
+    expect((await getJson("/api/journal/trips/nope/bars")).status).toBe(404);
+    const bad = await send("POST", "/api/journal/import", { csv: "a,b\n1,2" });
+    expect(bad.status).toBe(400);
+    expect(String(bad.body.error)).toMatch(/no header found/);
+    expect((await send("PUT", "/api/journal/settings", { timeZone: "Nope/Nope" })).status).toBe(
+      400,
+    );
+  });
+
+  it("only takes journal writes as JSON from a local page on a local host name", async () => {
+    const note = { setup: "x" };
+    const asText = await send("PUT", "/api/journal/settings", note, {
+      "content-type": "text/plain",
+    });
+    expect(asText.status).toBe(415);
+    const foreign = await send("PUT", "/api/journal/settings", note, {
+      "content-type": "application/json",
+      origin: "https://evil.example",
+    });
+    expect(foreign.status).toBe(403);
+    const res = await app.request("http://evil.example/api/journal/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tags: ["x"] }),
+    });
+    expect(res.status).toBe(403);
+    const local = await send(
+      "PUT",
+      "/api/journal/settings",
+      { tags: ["Seguiu o plano"] },
+      {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+      },
+    );
+    expect(local.status).toBe(200);
   });
 });

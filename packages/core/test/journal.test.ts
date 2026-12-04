@@ -1,0 +1,379 @@
+/*
+  Trade journal: statement parsing (Brazilian and English exports), the
+  flat-to-flat round-trip rule, the performance summary, and the JSON
+  persistence. Every money number here is worked out by hand in a comment.
+*/
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  buildRoundTrips,
+  defaultJournalSettings,
+  groupSummaries,
+  importJournalFills,
+  journalSymbol,
+  loadJournal,
+  parseFillsCsv,
+  parseNumber,
+  parseSide,
+  parseTimestamp,
+  saveJournalSettings,
+  saveTripNote,
+  summarize,
+  toJournalFills,
+  withNotes,
+  type JournalFill,
+  type JournalSettings,
+  type TradeFill,
+} from "../src";
+
+const settings: JournalSettings = defaultJournalSettings();
+
+function fills(list: TradeFill[]): JournalFill[] {
+  return toJournalFills(list, { source: "test", storeSymbols: [] });
+}
+
+function f(
+  side: "buy" | "sell",
+  quantity: number,
+  price: number,
+  executedAt: string,
+  symbol = "WINZ25",
+  fee?: number,
+): TradeFill {
+  return { symbol, side, quantity, price, executedAt, ...(fee !== undefined ? { fee } : {}) };
+}
+
+describe("statement parsing", () => {
+  it("reads a Brazilian fills export: preamble, ';', decimal comma, local time, fee columns", () => {
+    const csv = [
+      "Conta: 12345",
+      "Período: 01/12/2025 a 05/12/2025",
+      "",
+      "Ativo;C/V;Qtd;Preço;Data/Hora;Corretagem;Emolumentos",
+      "WINZ25;C;2;128.450;03/12/2025 10:15:03;0,00;0,50",
+      "WINZ25;V;2;128.530;03/12/2025 10:41:59;0,00;0,50",
+      "WDOF26;Venda;1;5.432,5;03/12/2025 11:02:00;1,20;0,30",
+      "TOTAL;;;;;;",
+    ].join("\n");
+    const parsed = parseFillsCsv(csv);
+    expect(parsed.layout).toBe("fills");
+    expect(parsed.delimiter).toBe(";");
+    expect(parsed.decimal).toBe(",");
+    expect(parsed.fills).toHaveLength(3);
+    expect(parsed.fills[0]).toEqual({
+      symbol: "WINZ25",
+      side: "buy",
+      quantity: 2,
+      price: 128450,
+      fee: 0.5,
+      // 10:15:03 in São Paulo (UTC-3) is 13:15:03Z
+      executedAt: "2025-12-03T13:15:03.000Z",
+    });
+    expect(parsed.fills[2]?.price).toBe(5432.5);
+    expect(parsed.fills[2]?.fee).toBeCloseTo(1.5);
+    expect(parsed.columns.fee).toBe("Corretagem + Emolumentos");
+    expect(parsed.skipped).toEqual([{ line: 8, reason: "no symbol (summary or blank row)" }]);
+  });
+
+  it("reads an English comma export with ISO timestamps and reports bad rows", () => {
+    const csv = [
+      "symbol,side,quantity,price,executed at,commission",
+      "WDOF26,buy,1,5432.5,2025-12-03T14:00:00Z,1.5",
+      "WDOF26,sell,1,5440,2025-12-03 11:30:00,1.5",
+      "WDOF26,hold,1,5440,2025-12-03 11:31:00,0",
+      "WDOF26,sell,1,5440,yesterday,0",
+    ].join("\n");
+    const parsed = parseFillsCsv(csv);
+    expect(parsed.fills).toHaveLength(2);
+    expect(parsed.fills[0]?.executedAt).toBe("2025-12-03T14:00:00.000Z");
+    // No offset: local São Paulo time.
+    expect(parsed.fills[1]?.executedAt).toBe("2025-12-03T14:30:00.000Z");
+    expect(parsed.skipped.map((s) => s.line)).toEqual([4, 5]);
+    expect(parsed.skipped[0]?.reason).toMatch(/neither buy nor sell/);
+  });
+
+  it("combines separate date and time columns", () => {
+    const csv =
+      "Papel;Natureza;Quantidade;Preço;Data;Hora\nBITZ25;Compra;3;530.000;04/12/2025;09:05\n";
+    const parsed = parseFillsCsv(csv);
+    expect(parsed.fills[0]?.executedAt).toBe("2025-12-04T12:05:00.000Z");
+    expect(parsed.fills[0]?.price).toBe(530000);
+  });
+
+  it("turns a round-trip report row into its entry and exit fills", () => {
+    const csv = [
+      "Ativo;Abertura;Fechamento;Tempo Operação;Qtd Compra;Qtd Venda;Lado;Preço Compra;Preço Venda;Res. Operação",
+      "WINZ25;03/12/2025 09:10:00;03/12/2025 09:25:30;15min;1;1;V;128.300;128.400;-20,00",
+    ].join("\n");
+    const parsed = parseFillsCsv(csv);
+    expect(parsed.layout).toBe("round-trips");
+    expect(parsed.fills).toEqual([
+      {
+        symbol: "WINZ25",
+        side: "sell",
+        quantity: 1,
+        price: 128400,
+        executedAt: "2025-12-03T12:10:00.000Z",
+      },
+      {
+        symbol: "WINZ25",
+        side: "buy",
+        quantity: 1,
+        price: 128300,
+        executedAt: "2025-12-03T12:25:30.000Z",
+      },
+    ]);
+  });
+
+  it("names the columns it needs when no header fits", () => {
+    expect(() => parseFillsCsv("a;b;c\n1;2;3\n")).toThrow(/Ativo; C\/V; Qtd; Preço/);
+  });
+
+  it("parses numbers, sides and timestamps in both conventions", () => {
+    expect(parseNumber("1.234,50", ",")).toBe(1234.5);
+    expect(parseNumber("1,234.50", ".")).toBe(1234.5);
+    expect(parseNumber("R$ (12,30)", ",")).toBe(-12.3);
+    expect(parseNumber("abc", ".")).toBeNull();
+    expect(parseSide("C")).toBe("buy");
+    expect(parseSide("Venda")).toBe("sell");
+    expect(parseSide("SELL")).toBe("sell");
+    expect(parseSide("Limite")).toBeNull();
+    // Brazil had daylight time until 2019: January 2018 was UTC-2.
+    expect(parseTimestamp("10/01/2018 10:00", "America/Sao_Paulo")).toBe(
+      "2018-01-10T12:00:00.000Z",
+    );
+    expect(parseTimestamp("2025-12-03T10:00:00-03:00", "UTC")).toBe("2025-12-03T13:00:00.000Z");
+  });
+});
+
+describe("symbols and fill ids", () => {
+  it("maps B3 contract codes to their root, unless told otherwise", () => {
+    expect(journalSymbol("WINZ25", [])).toBe("WIN");
+    expect(journalSymbol("wdof26", [])).toBe("WDO");
+    expect(journalSymbol("WIN$N", [])).toBe("WIN");
+    expect(journalSymbol("WINFUT", [])).toBe("WIN");
+    expect(journalSymbol("PETR4", [])).toBe("PETR4");
+    expect(journalSymbol("WINZ25", ["WINZ25"])).toBe("WINZ25");
+    expect(journalSymbol("WINZ25", [], { WINZ25: "MINI" })).toBe("MINI");
+  });
+
+  it("gives identical fills distinct, re-import-stable ids", () => {
+    const list = [
+      f("buy", 1, 100, "2025-12-03T13:00:00Z"),
+      f("buy", 1, 100, "2025-12-03T13:00:00Z"),
+    ];
+    const a = fills(list);
+    const b = fills(list);
+    expect(a[0]?.id).not.toBe(a[1]?.id);
+    expect(a.map((x) => x.id)).toEqual(b.map((x) => x.id));
+  });
+});
+
+describe("round trips", () => {
+  it("prices a simple WIN long with the B3 multiplier", () => {
+    // +80 points × 2 contracts × R$0.20 = R$32; fees 0.5 + 0.5 = R$1 → net R$31
+    const trips = buildRoundTrips(
+      fills([
+        f("buy", 2, 128450, "2025-12-03T13:15:00Z", "WINZ25", 0.5),
+        f("sell", 2, 128530, "2025-12-03T13:42:00Z", "WINZ25", 0.5),
+      ]),
+      settings,
+    );
+    expect(trips).toHaveLength(1);
+    const t = trips[0];
+    expect(t).toMatchObject({
+      symbol: "WIN",
+      rawSymbols: ["WINZ25"],
+      direction: "long",
+      status: "closed",
+      tradeDate: "2025-12-03",
+      quantity: 2,
+      maxPosition: 2,
+      avgEntry: 128450,
+      avgExit: 128530,
+      points: 80,
+      pointsTotal: 160,
+      multiplier: 0.2,
+      entryHour: 10,
+      weekday: 3,
+      durationMin: 27,
+    });
+    expect(t?.grossPnl).toBeCloseTo(32);
+    expect(t?.netPnl).toBeCloseTo(31);
+  });
+
+  it("scales in and out, and charges the per-contract cost on every side", () => {
+    // Short 1 @ 5450, add 1 @ 5460 (avg 5455), cover 1 @ 5440 and 1 @ 5430 (avg 5435).
+    // 20 points × 2 × R$10 = R$400; cost R$1.25 × 4 contracts = R$5 → R$395
+    const s: JournalSettings = { ...settings, contracts: { WDO: { feePerContract: 1.25 } } };
+    const [t] = buildRoundTrips(
+      fills([
+        f("sell", 1, 5450, "2025-12-03T13:00:00Z", "WDOF26"),
+        f("sell", 1, 5460, "2025-12-03T13:05:00Z", "WDOF26"),
+        f("buy", 1, 5440, "2025-12-03T13:10:00Z", "WDOF26"),
+        f("buy", 1, 5430, "2025-12-03T13:20:00Z", "WDOF26"),
+      ]),
+      s,
+    );
+    expect(t).toMatchObject({ direction: "short", avgEntry: 5455, avgExit: 5435, points: 20 });
+    expect(t?.maxPosition).toBe(2);
+    expect(t?.fees).toBeCloseTo(5);
+    expect(t?.netPnl).toBeCloseTo(395);
+  });
+
+  it("splits a fill that flips the position into two trades", () => {
+    const trips = buildRoundTrips(
+      fills([
+        f("buy", 1, 100, "2025-12-03T13:00:00Z", "X"),
+        f("sell", 3, 110, "2025-12-03T13:10:00Z", "X", 3),
+        f("buy", 2, 105, "2025-12-03T13:20:00Z", "X"),
+      ]),
+      settings,
+    );
+    expect(trips.map((t) => [t.direction, t.quantity, t.points])).toEqual([
+      ["long", 1, 10],
+      ["short", 2, 5],
+    ]);
+    // The flipping fill's R$3 fee splits by quantity: 1 for the close, 2 for the new short.
+    expect(trips[0]?.fees).toBeCloseTo(1);
+    expect(trips[1]?.fees).toBeCloseTo(2);
+    expect(trips[1]?.id).toMatch(/-r$/);
+    expect(trips[1]?.entryAt).toBe("2025-12-03T13:10:00Z");
+  });
+
+  it("keeps an unfinished position open, with no result", () => {
+    const [t] = buildRoundTrips(
+      fills([
+        f("buy", 2, 100, "2025-12-03T13:00:00Z", "X"),
+        f("sell", 1, 101, "2025-12-03T13:05:00Z", "X"),
+      ]),
+      settings,
+    );
+    expect(t).toMatchObject({ status: "open", netPnl: null, points: null, exitAt: null });
+  });
+
+  it("assigns trade dates from the session windows when given", () => {
+    const raw = fills([
+      f("buy", 1, 100, "2025-12-03T23:30:00Z", "X"),
+      f("sell", 1, 101, "2025-12-03T23:40:00Z", "X"),
+    ]);
+    const window = {
+      symbol: "X",
+      sessionKey: "globex",
+      tradeDate: "2025-12-04",
+      startMs: Date.parse("2025-12-03T23:00:00Z"),
+      endMs: Date.parse("2025-12-04T22:00:00Z"),
+      isHalfDay: false,
+    };
+    expect(buildRoundTrips(raw, settings, { X: [window] })[0]?.tradeDate).toBe("2025-12-04");
+    expect(buildRoundTrips(raw, settings)[0]?.tradeDate).toBe("2025-12-03");
+  });
+});
+
+describe("performance summary", () => {
+  // Five 1-lot trades on symbol X (multiplier 1): +10, -5, -5, +20, 0
+  const results = [10, -5, -5, 20, 0];
+  const list: TradeFill[] = results.flatMap((r, i) => [
+    f("buy", 1, 100, `2025-12-0${i + 1}T13:00:00Z`, "X"),
+    f("sell", 1, 100 + r, `2025-12-0${i + 1}T13:30:00Z`, "X"),
+  ]);
+  const trips = withNotes(buildRoundTrips(fills(list), settings), {});
+
+  it("computes the standard journal metrics", () => {
+    const s = summarize(trips);
+    expect(s).toMatchObject({
+      trades: 5,
+      wins: 2,
+      losses: 2,
+      breakeven: 1,
+      net: 20,
+      grossProfit: 30,
+      grossLoss: -10,
+      avgWin: 15,
+      avgLoss: -5,
+      payoff: 3,
+      profitFactor: 3,
+      expectancy: 4,
+      best: 20,
+      worst: -5,
+      // equity 10, 5, 0, 20, 20 → peak 10 to trough 0
+      maxDrawdown: 10,
+      maxConsecutiveWins: 1,
+      maxConsecutiveLosses: 2,
+      avgDurationMin: 30,
+    });
+    expect(s.winRate?.estimate).toBeCloseTo(0.4);
+    expect(s.winRate?.n).toBe(5);
+    expect(s.winRate?.lowSample).toBe(true);
+    // Wilson 95% for 2/5
+    expect(s.winRate?.ci95[0]).toBeCloseTo(0.1176, 3);
+    expect(s.winRate?.ci95[1]).toBeCloseTo(0.7693, 3);
+  });
+
+  it("computes R multiples from the planned stop and groups by setup", () => {
+    const first = trips[0];
+    const second = trips[1];
+    if (!first || !second) throw new Error("fixture");
+    const notes = {
+      [first.id]: { setup: "Rompimento", stopPoints: 5 },
+      [second.id]: { setup: "Rompimento", stopPoints: 5, tags: ["Moveu o stop"] },
+    };
+    const noted = withNotes(buildRoundTrips(fills(list), settings), notes);
+    expect(noted[0]?.rMultiple).toBe(2);
+    expect(noted[1]?.rMultiple).toBe(-1);
+    expect(summarize(noted).avgR).toBe(0.5);
+    const groups = groupSummaries(noted, "setup");
+    expect(groups.map((g) => [g.key, g.summary.trades, g.summary.net])).toEqual([
+      ["(sem setup)", 3, 15],
+      ["Rompimento", 2, 5],
+    ]);
+    expect(groupSummaries(noted, "tag").find((g) => g.key === "Moveu o stop")?.summary.net).toBe(
+      -5,
+    );
+  });
+});
+
+describe("persistence", () => {
+  it("deduplicates re-imports and keeps notes and settings as JSON", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-journal-"));
+    const list = fills([
+      f("buy", 1, 100, "2025-12-03T13:00:00Z"),
+      f("sell", 1, 110, "2025-12-03T13:30:00Z"),
+    ]);
+    expect(importJournalFills(dir, list)).toMatchObject({
+      added: 2,
+      duplicates: 0,
+      total: 2,
+      symbols: ["WIN"],
+    });
+    expect(importJournalFills(dir, list)).toMatchObject({ added: 0, duplicates: 2, total: 2 });
+
+    const tripId = list[0]?.id ?? "";
+    saveTripNote(dir, tripId, {
+      setup: " Rompimento ",
+      tags: ["FOMO", "FOMO", " "],
+      notes: "entrei cedo",
+      rating: 3,
+    });
+    expect(loadJournal(dir).notes[tripId]).toMatchObject({
+      setup: "Rompimento",
+      tags: ["FOMO"],
+      notes: "entrei cedo",
+      rating: 3,
+    });
+    expect(saveTripNote(dir, tripId, { setup: "", tags: [] })).toBeNull();
+    expect(loadJournal(dir).notes[tripId]).toBeUndefined();
+    expect(() => saveTripNote(dir, tripId, { rating: 9 })).toThrow();
+
+    saveJournalSettings(dir, { contracts: { WIN: { feePerContract: 0.25 } } });
+    const s = loadJournal(dir).settings;
+    expect(s.contracts.WIN).toEqual({ feePerContract: 0.25 });
+    expect(s.setups).toContain("Rompimento");
+    expect(() => saveJournalSettings(dir, { timeZone: "Mars/Olympus" })).toThrow(/time zone/);
+    expect(JSON.parse(readFileSync(join(dir, "journal", "fills.json"), "utf8")).fills).toHaveLength(
+      2,
+    );
+  });
+});
