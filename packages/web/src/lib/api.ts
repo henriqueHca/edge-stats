@@ -172,6 +172,29 @@ export interface JournalImportResult {
   taggedDays: number | null;
 }
 
+export interface BarsImportResult {
+  files: {
+    name: string;
+    contract: string;
+    root: string;
+    tfMinutes: number;
+    bars: number;
+    from: string | null;
+    to: string | null;
+    added: boolean;
+  }[];
+  errors: { name: string; error: string }[];
+  symbols: {
+    symbol: string;
+    configured: boolean;
+    conflict: string | null;
+    bars: number;
+    from: string | null;
+    to: string | null;
+  }[];
+  coverage: { symbol: string; trades: number; withBars: number; missingDays: string[] }[];
+}
+
 export const api = {
   health: (signal?: AbortSignal) => get<HealthResponse>("/api/health", signal),
   registry: (signal?: AbortSignal) =>
@@ -206,6 +229,9 @@ export const api = {
     decimal?: "," | ".";
     monthFirst?: boolean;
   }) => post<JournalImportResult>("/api/journal/import", body),
+  /** Profit chart exports (bytes as base64): saved, configured and synced. */
+  barsImport: (files: { name: string; base64: string }[]) =>
+    post<BarsImportResult>("/api/bars/import", { files }),
   /** One session's bars and derived levels for the session view; `context` = pre-session bars (0-240). */
   sessionBars: (sessionId: string, opts?: { context?: number }, signal?: AbortSignal) => {
     const q = opts?.context === undefined ? "" : `?context=${opts.context}`;

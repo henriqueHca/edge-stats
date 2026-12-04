@@ -23,6 +23,7 @@ ever mention the env var _names_. Keys stay on your box.
 | `lse`         | Stocks, FX, crypto, commodities, indices, ETFs, futures — deep multi-asset 1m history | Free, one free API key                                                                    | `LSE_API_KEY`                        |
 | `dukascopy`   | FX, index CFDs, commodities, crypto — deep 1m history                                 | Free, keyless (public tick archive)                                                       | —                                    |
 | `hyperliquid` | Hyperliquid perp crypto, live 1m tail                                                 | Free, keyless (venue retains ~5000 candles per interval)                                  | —                                    |
+| `profit`      | B3 futures and stocks (WIN, WDO, BIT, …) exported from Profit charts                  | Per your Profit subscription — exports you already have cost nothing extra                | —                                    |
 | IBKR          | _(planned — see below)_                                                               |                                                                                           |                                      |
 
 All examples below are `symbols[]` entries for `edge-stats.config.json`.
@@ -250,6 +251,42 @@ the perp fresh.
 
 `adapterOptions.coin` maps your store symbol to the Hyperliquid coin name
 when they differ.
+
+## profit — B3 bars from your Profit charts
+
+There is no free B3 intraday feed, but Profit (Nelogica) exports what its
+charts show: open a 1-minute chart of the contract, then the platform's
+data export ("Exportar dados"), one file per contract. The file has no
+header, newest bar first:
+
+```
+WINZ26;01/12/2026;18:24:00;175120,00;175215,00;175040,00;175060,00;1230525630,00;35142
+```
+
+(asset; date; time of the bar's open in Brasília; open; high; low; close;
+financial volume; contracts). The easy path does the config for you:
+
+```bash
+edgestats bars import WINZ26_F_0_1min_….csv WDOF27_F_0_1min_….csv BITZ26_F_0_1min_….csv
+```
+
+(or **Importar barras (Profit)** on the Journal page). Each export is
+checked and kept in `<dataDir>/imports/profit/`; its root (`WIN` for
+`WINZ26`) becomes a symbol like
+
+```json
+{ "symbol": "WIN", "adapter": "profit", "assetClass": "future", "exchange": "B3", "tf": "1m" }
+```
+
+and syncs. Every sync rebuilds the symbol from the whole folder, so
+overlapping or repeated exports are fine: where two files hold the same
+bar, the one that reaches further wins (a bar exported while it was still
+forming takes its final values from the later file). With several
+contracts of one root, each trading day comes from the contract that
+traded the most that day, and every bar keeps its contract, so the journal
+measures each trade only against bars of the contract it was executed in.
+Profit Pro charts hold about 50,000 bars, roughly three months of WIN in
+1 minute; export again before they scroll away.
 
 ## IBKR (planned)
 

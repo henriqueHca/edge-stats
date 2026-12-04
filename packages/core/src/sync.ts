@@ -78,11 +78,14 @@ async function syncOne(
   };
   requireEnv(ctx, adapter);
 
-  if (full) {
+  if (full || adapter.rebuildOnSync === true) {
     await store.dropBars(symbol.symbol, symbol.tf);
     await store.clearWatermark(symbol.symbol, symbol.tf, adapter.id);
   }
-  const watermark = full ? null : await store.getWatermark(symbol.symbol, symbol.tf, adapter.id);
+  const watermark =
+    full || adapter.rebuildOnSync === true
+      ? null
+      : await store.getWatermark(symbol.symbol, symbol.tf, adapter.id);
 
   let inserted = 0;
   let skipped = 0;

@@ -25,6 +25,12 @@ export interface Adapter {
   doc: string;
   /** Env var names the adapter reads (documented, checked before fetch). */
   requiresEnv: string[];
+  /**
+   * File-backed sources whose files can overlap or be replaced (re-exports):
+   * every sync drops the symbol's bars and re-reads everything, instead of
+   * appending past the watermark.
+   */
+  rebuildOnSync?: boolean;
   fetchBars(ctx: AdapterContext, req: FetchRequest): AsyncGenerator<BarRow[]>;
 }
 

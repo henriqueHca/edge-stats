@@ -261,13 +261,15 @@ export async function enrichExcursions(
     if (globs.length === 0) continue;
     const values = list
       .map(
-        (t) => `(${sqlStr(t.id)}, ${sqlNum(t.entryTs - tfMs)}, ${sqlNum(t.exitTs ?? t.entryTs)})`,
+        (t) =>
+          `(${sqlStr(t.id)}, ${sqlNum(t.entryTs - tfMs)}, ${sqlNum(t.exitTs ?? t.entryTs)}, ${sqlStr(tradedContracts(t).join(","))})`,
       )
       .join(", ");
     const rows = await store.all(`
       SELECT t.id AS id, min(b.low) AS lo, max(b.high) AS hi
       FROM read_parquet([${globs.map((g) => sqlPath(g)).join(", ")}], union_by_name = true) b
-      JOIN (VALUES ${values}) t(id, f, e) ON b.ts > t.f AND b.ts <= t.e
+      JOIN (VALUES ${values}) t(id, f, e, c) ON b.ts > t.f AND b.ts <= t.e
+        AND (t.c = '' OR b.contract IS NULL OR list_contains(string_split(t.c, ','), b.contract))
       GROUP BY t.id
     `);
     for (const r of rows) {
@@ -284,6 +286,26 @@ export async function enrichExcursions(
     const down = Math.max(0, t.avgEntry - x.lo);
     return t.direction === "long" ? { ...t, mfe: up, mae: down } : { ...t, mfe: down, mae: up };
   });
+}
+
+/**
+ * The dated contracts a trade was executed in (WINZ26), when every leg names
+ * one. Bars carry their contract, and a trade is measured only against bars
+ * of its own contract: in a roll week the stored series can be the other
+ * contract, priced hundreds of points away. Continuous or plain symbols
+ * (WIN$N, PETR4) return [] and match any bar.
+ */
+export function tradedContracts(trip: JournalTrip): string[] {
+  const codes = trip.rawSymbols.map((s) => s.toUpperCase());
+  return codes.length > 0 && codes.every((c) => /^[A-Z]{3}[FGHJKMNQUVXZ]\d{2}$/.test(c))
+    ? codes
+    : [];
+}
+
+function contractFilter(trip: JournalTrip): string {
+  const codes = tradedContracts(trip);
+  if (codes.length === 0) return "";
+  return `AND (contract IS NULL OR contract IN (${codes.map((c) => sqlStr(c)).join(", ")}))`;
 }
 
 function tfMillis(tf: string): number {
@@ -392,7 +414,7 @@ export async function getTripBars(
     const rows = await store.all(`
       SELECT ts, open, high, low, close
       FROM read_parquet([${globs.map((g) => sqlPath(g)).join(", ")}], union_by_name = true)
-      WHERE ts >= ${sqlNum(from)} AND ts <= ${sqlNum(to)}
+      WHERE ts >= ${sqlNum(from)} AND ts <= ${sqlNum(to)} ${contractFilter(trip)}
       ORDER BY ts LIMIT ${TRIP_MAX_BARS}
     `);
     bars = rows.map((r) => ({
@@ -410,7 +432,7 @@ export async function getTripBars(
     bars,
     note:
       bars.length === 0
-        ? `No ${cfg.symbol} bars in the store around this trade. Sync bars covering ${trip.tradeDate}.`
+        ? `No ${cfg.symbol} bars${tradedContracts(trip).length > 0 ? ` of ${tradedContracts(trip).join("/")}` : ""} in the store around this trade. Import or sync bars covering ${trip.tradeDate}.`
         : null,
   };
 }

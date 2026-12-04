@@ -134,7 +134,7 @@ That second line is your realized day-win rate on NR7 sessions, with its N and 9
 
 ## Trade journal
 
-`edgestats journal import extrato.csv` and the dashboard's Journal page turn your executions into round trips with their results, MAE/MFE from your bars, and a note per trade (setup, tags, rating, planned stop, free text). Statistics come back by setup, symbol, side, weekday, hour or tag, and the win rate carries its N and 95% interval like every other estimate. It reads Brazilian platform exports (`;`, decimal comma, `dd/mm/yyyy`) and groups B3 contract codes under their root. Details: [docs/journal.md](docs/journal.md).
+`edgestats journal import extrato.csv` and the dashboard's Journal page turn your executions into round trips with their results, MAE/MFE from your bars, and a note per trade (setup, tags, rating, planned stop, free text). Statistics come back by setup, symbol, side, weekday, hour or tag, and the win rate carries its N and 95% interval like every other estimate. It reads Brazilian platform exports (`;`, decimal comma, `dd/mm/yyyy`) and groups B3 contract codes under their root; `edgestats bars import` brings the 1-minute bars from Profit chart exports. Details: [docs/journal.md](docs/journal.md).
 
 ## MCP
 

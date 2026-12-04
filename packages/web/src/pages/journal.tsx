@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Star, Upload, X } from "lucide-react";
 import type {
   JournalGroupBy,
+  BarsImportResult,
   JournalImportResult,
   JournalQuery,
   JournalSettings,
@@ -140,6 +141,116 @@ function ImportButton({ onDone }: { onDone: (r: JournalImportResult) => void }) 
       </Button>
       {error ? <ErrorNote error={error} compact /> : null}
     </div>
+  );
+}
+
+function toBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function BarsImportButton({ onDone }: { onDone: (r: BarsImportResult) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const pick = async (list: FileList) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const files = await Promise.all(
+        [...list].map(async (f) => ({ name: f.name, base64: toBase64(await f.arrayBuffer()) })),
+      );
+      onDone(await api.barsImport(files));
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+      if (input.current) input.current.value = "";
+    }
+  };
+  return (
+    <div className="flex flex-col items-end gap-2">
+      <input
+        ref={input}
+        type="file"
+        multiple
+        accept=".csv,.txt,text/csv"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) void pick(e.target.files);
+        }}
+      />
+      <Button
+        disabled={busy}
+        onClick={() => input.current?.click()}
+        title="Arquivos do Profit: gráfico de 1 minuto → Exportar dados, um arquivo por contrato"
+      >
+        <Upload className="size-3.5" aria-hidden="true" />
+        {busy ? "importando barras…" : "Importar barras (Profit)"}
+      </Button>
+      {error ? <ErrorNote error={error} compact /> : null}
+    </div>
+  );
+}
+
+function BarsImportReport({ result, onClose }: { result: BarsImportResult; onClose: () => void }) {
+  return (
+    <Panel className="mt-6 p-4">
+      <div className="flex items-start justify-between gap-4">
+        <div className="space-y-1 text-sm">
+          {result.files.map((f) => (
+            <div key={`${f.contract}-${f.name}`}>
+              <span className="font-medium">{f.contract}</span>
+              <span className="text-muted-foreground">
+                {" "}
+                · {f.bars.toLocaleString("pt-BR")} barras de {f.tfMinutes} min ·{" "}
+                {fmtDate(f.from ?? "")} a {fmtDate(f.to ?? "")}
+                {f.added ? "" : " · já importado antes"}
+              </span>
+            </div>
+          ))}
+          {result.errors.map((e) => (
+            <div key={e.name} className="text-xs text-warning">
+              {e.name}: não parece um arquivo exportado do gráfico do Profit ({e.error})
+            </div>
+          ))}
+          {result.symbols
+            .filter((s) => s.conflict)
+            .map((s) => (
+              <div key={s.symbol} className="text-xs text-warning">
+                {s.symbol} já está configurado com outra fonte de dados; o arquivo foi guardado, mas
+                não foi usado.
+              </div>
+            ))}
+          {result.coverage.map((c) => (
+            <div
+              key={c.symbol}
+              className={cn(
+                "text-xs",
+                c.missingDays.length > 0 ? "text-warning" : "text-muted-foreground",
+              )}
+            >
+              {c.symbol}: {c.withBars} de {c.trades} trades com barras
+              {c.missingDays.length > 0
+                ? ` · faltam os dias ${c.missingDays.map(fmtDate).join(", ")} (exporte de novo cobrindo esses dias)`
+                : ""}
+            </div>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="text-faint hover:text-foreground"
+          aria-label="fechar"
+        >
+          <X className="size-4" />
+        </button>
+      </div>
+    </Panel>
   );
 }
 
@@ -539,7 +650,9 @@ function TripDetail({
             ) : null}
             {bars.data?.note ? (
               <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
-                Sem gráfico: {bars.data.note}
+                Sem gráfico: não há barras de {trip.rawSymbols.join("/")} em{" "}
+                {fmtDate(trip.tradeDate)}. No Profit, exporte o gráfico de 1 minuto desse contrato
+                cobrindo esse dia e use <b>Importar barras (Profit)</b>.
               </div>
             ) : null}
           </div>
@@ -699,6 +812,7 @@ export function JournalPage() {
   const [query, setQuery] = useState<JournalQuery>({ by: "setup" });
   const [selected, setSelected] = useState<string | null>(null);
   const [imported, setImported] = useState<JournalImportResult | null>(null);
+  const [barsImported, setBarsImported] = useState<BarsImportResult | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const view = useAsync((signal) => api.journal(query, signal), [JSON.stringify(query)]);
   const data = view.data;
@@ -721,6 +835,12 @@ export function JournalPage() {
           <Button onClick={() => setShowSettings((s) => !s)}>
             {showSettings ? "Fechar configuração" : "Configurar"}
           </Button>
+          <BarsImportButton
+            onDone={(r) => {
+              setBarsImported(r);
+              view.reload();
+            }}
+          />
           <ImportButton
             onDone={(r) => {
               setImported(r);
@@ -731,6 +851,9 @@ export function JournalPage() {
       </div>
 
       {imported ? <ImportReport result={imported} onClose={() => setImported(null)} /> : null}
+      {barsImported ? (
+        <BarsImportReport result={barsImported} onClose={() => setBarsImported(null)} />
+      ) : null}
       {showSettings && data ? (
         <SettingsPanel settings={data.settings} symbols={data.symbols} onSaved={view.reload} />
       ) : null}
