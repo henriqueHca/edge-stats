@@ -1,0 +1,61 @@
+00000000000000000000000000000000,07/12/2026,07/12/2026
+Corretora;Conta;Titular;ClOrdID;Ativo;Lado;Status;Criação;Última Atualização;Preço;Preço Stop;Qtd;Preço Médio;Qtd Executada;Qtd restante;Total;Total Executado;Validade;Data Validade;Estratégia;Mensagem;Carteira;Tipo de Ordem;TaskID;Bolsa;Origem
+XP;0000000;Fulano de Tal;ORD0001;WDOF27;V;Cancelada;07/12/2026 16:34:41.776;07/12/2026 17:01:28.367;5.730,00;-;1;-;-;-;57.300,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0002;WDOF27;V;Cancelada;07/12/2026 16:34:41.776;07/12/2026 17:01:28.367;5.739,50;-;2;-;-;-;114.790,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0003;WDOF27;V;Cancelada;07/12/2026 16:08:20.500;07/12/2026 17:01:28.367;5.730,00;-;2;-;-;-;114.600,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0004;WDOF27;V;Cancelada;07/12/2026 16:08:20.500;07/12/2026 17:01:28.367;5.739,50;-;1;-;-;-;57.395,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0005;WDOF27;V;Cancelada;07/12/2026 15:54:45.370;07/12/2026 17:01:28.367;5.730,00;-;1;-;-;-;57.300,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0006;WDOF27;V;Cancelada;07/12/2026 15:48:01.161;07/12/2026 17:01:28.367;5.739,50;-;1;-;-;-;57.395,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0007;WDOF27;V;Cancelada;07/12/2026 15:58:15.327;07/12/2026 17:01:28.335;5.739,50;-;1;-;-;-;57.395,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0008;WDOF27;V;Executada;07/12/2026 16:34:41.776;07/12/2026 17:01:28.304;5.709,00;5.714,00;2;5.714,00;2;-;114.180,00;114.280,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0009;WDOF27;V;Executada;07/12/2026 16:34:41.776;07/12/2026 17:01:28.304;5.709,00;5.714,00;1;5.714,00;1;-;57.090,00;57.140,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0010;WDOF27;V;Executada;07/12/2026 15:48:01.161;07/12/2026 17:01:28.304;5.709,00;5.714,00;1;5.714,00;1;-;57.090,00;57.140,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0011;WDOF27;V;Executada;07/12/2026 16:08:20.500;07/12/2026 17:01:28.304;5.709,00;5.714,00;1;5.714,00;1;-;57.090,00;57.140,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0012;WDOF27;V;Executada;07/12/2026 15:54:45.370;07/12/2026 17:01:28.304;5.709,00;5.714,00;1;5.714,00;1;-;57.090,00;57.140,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0013;WDOF27;V;Executada;07/12/2026 16:08:20.484;07/12/2026 17:01:28.273;5.709,00;5.714,00;2;5.714,00;2;-;114.180,00;114.280,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0014;WDOF27;V;Executada;07/12/2026 15:58:15.327;07/12/2026 17:01:28.257;5.709,00;5.714,00;1;5.714,00;1;-;57.090,00;57.140,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0015;WDOF27;C;Executada;07/12/2026 16:33:07.799;07/12/2026 16:34:41.776;5.733,00;5.720,50;3;5.720,00;3;-;171.990,00;171.600,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0016;WDOF27;C;Cancelada;07/12/2026 16:26:42.890;07/12/2026 16:30:56.671;5.736,50;5.724,00;3;-;-;-;172.095,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0017;WDOF27;V;Cancelada;07/12/2026 15:58:15.327;07/12/2026 16:17:07.163;5.686,50;5.691,50;1;-;-;-;56.865,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0018;WDOF27;V;Executada;07/12/2026 15:58:15.327;07/12/2026 16:17:07.132;5.711,50;-;1;5.711,50;1;-;57.115,00;57.115,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0019;WDOF27;C;Executada;07/12/2026 16:05:55.176;07/12/2026 16:08:20.484;5.715,00;5.702,50;3;5.702,50;3;-;171.450,00;171.075,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0020;WDOF27;V;Cancelada;07/12/2026 15:54:45.370;07/12/2026 16:00:01.374;5.675,50;5.680,50;1;-;-;-;56.755,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0021;WDOF27;V;Executada;07/12/2026 15:54:45.370;07/12/2026 16:00:01.359;5.701,50;-;1;5.701,50;1;-;57.015,00;57.015,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0022;WDOF27;C;Executada;07/12/2026 15:58:15.312;07/12/2026 15:58:15.327;5.715,50;-;2;5.696,00;2;-;114.310,00;113.920,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0023;WDOF27;V;Cancelada;07/12/2026 15:48:01.161;07/12/2026 15:55:50.575;5.670,00;5.675,00;2;-;-;-;113.400,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0024;WDOF27;V;Executada;07/12/2026 15:48:01.161;07/12/2026 15:55:50.544;5.692,50;-;2;5.692,50;2;-;113.850,00;113.850,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0025;WDOF27;C;Executada;07/12/2026 15:54:45.323;07/12/2026 15:54:45.370;5.704,00;-;2;5.684,50;2;-;114.080,00;113.690,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0026;WDOF27;C;Executada;07/12/2026 15:47:52.954;07/12/2026 15:48:01.145;5.698,50;5.686,00;3;5.686,00;3;-;170.955,00;170.580,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0027;WDOF27;C;Cancelada;07/12/2026 15:41:20.114;07/12/2026 15:42:58.042;5.700,00;5.687,50;3;-;-;-;171.000,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0028;WDOF27;C;Cancelada;07/12/2026 15:06:01.114;07/12/2026 15:25:11.860;5.704,00;5.689,00;5;-;-;-;285.200,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Gráfico de Ordens Mobile
+XP;0000000;Fulano de Tal;ORD0029;WDOF27;C;Cancelada;07/12/2026 11:51:16.169;07/12/2026 12:18:46.898;5.650,50;-;2;-;-;-;113.010,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0030;WDOF27;C;Cancelada;07/12/2026 11:08:13.885;07/12/2026 12:18:46.882;5.656,50;-;1;-;-;-;56.565,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0031;WDOF27;C;Cancelada;07/12/2026 11:08:13.885;07/12/2026 12:18:46.866;5.623,00;-;1;-;-;-;56.230,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0032;WDOF27;C;Cancelada;07/12/2026 11:51:16.169;07/12/2026 12:18:46.866;5.637,00;-;1;-;-;-;56.370,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0033;WDOF27;C;Executada;07/12/2026 11:51:16.169;07/12/2026 12:18:46.835;5.680,50;5.675,50;1;5.675,50;1;-;56.805,00;56.755,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0034;WDOF27;C;Executada;07/12/2026 11:08:13.885;07/12/2026 12:18:46.835;5.680,50;5.675,50;1;5.675,50;1;-;56.805,00;56.755,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0035;WDOF27;C;Executada;07/12/2026 11:08:13.885;07/12/2026 12:18:46.835;5.680,50;5.675,50;1;5.675,50;1;-;56.805,00;56.755,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0036;WDOF27;C;Executada;07/12/2026 11:51:16.169;07/12/2026 12:18:46.835;5.680,50;5.675,50;2;5.675,50;2;-;113.610,00;113.510,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0037;WDOF27;V;Executada;07/12/2026 11:51:16.091;07/12/2026 11:51:16.169;5.643,50;-;3;5.663,50;3;-;169.305,00;169.905,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0038;WDOF27;V;Cancelada;07/12/2026 11:37:05.182;07/12/2026 11:42:23.185;5.647,50;5.660,00;2;-;-;-;112.950,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0039;WDOF27;C;Cancelada;07/12/2026 11:03:04.807;07/12/2026 11:19:04.469;5.692,50;5.687,50;1;-;-;-;56.925,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0040;WDOF27;C;Executada;07/12/2026 11:03:04.807;07/12/2026 11:19:04.368;5.668,00;-;1;5.668,00;1;-;56.680,00;56.680,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0041;WDOF27;V;Executada;07/12/2026 11:08:10.006;07/12/2026 11:08:13.838;5.671,50;5.684,00;2;5.683,50;2;-;113.430,00;113.670,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0042;WDOF27;C;Cancelada;07/12/2026 11:03:04.807;07/12/2026 11:04:48.952;5.738,00;5.733,00;2;-;-;-;114.760,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0043;WDOF27;C;Executada;07/12/2026 11:03:04.807;07/12/2026 11:04:48.863;5.713,00;-;2;5.713,00;2;-;114.260,00;114.260,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0044;WDOF27;V;Executada;07/12/2026 11:03:04.731;07/12/2026 11:03:04.776;5.724,50;-;3;5.724,50;3;-;171.735,00;171.735,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0045;WDOF27;C;Cancelada;07/12/2026 09:35:29.713;07/12/2026 10:48:17.773;5.690,50;-;2;-;-;-;113.810,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0046;WDOF27;C;Cancelada;07/12/2026 09:56:11.068;07/12/2026 10:48:17.767;5.676,00;-;1;-;-;-;56.760,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0047;WDOF27;C;Executada;07/12/2026 09:56:11.068;07/12/2026 10:48:17.736;5.724,00;5.719,00;1;5.719,00;1;-;57.240,00;57.190,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0048;WDOF27;C;Executada;07/12/2026 09:35:29.713;07/12/2026 10:48:17.736;5.724,00;5.719,00;2;5.719,00;2;-;114.480,00;114.380,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0049;WDOF27;C;Cancelada;07/12/2026 09:56:11.068;07/12/2026 09:59:18.195;5.728,50;5.723,50;2;-;-;-;114.570,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0050;WDOF27;C;Executada;07/12/2026 09:56:11.068;07/12/2026 09:59:18.148;5.706,00;-;2;5.706,00;2;-;114.120,00;114.120,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0051;WDOF27;V;Executada;07/12/2026 09:56:00.755;07/12/2026 09:56:11.068;5.703,50;5.716,00;3;5.716,00;3;-;171.105,00;171.480,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0052;WDOF27;C;Cancelada;07/12/2026 09:35:29.713;07/12/2026 09:42:13.788;5.734,50;5.729,50;3;-;-;-;172.035,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0053;WDOF27;C;Executada;07/12/2026 09:35:29.713;07/12/2026 09:42:13.772;5.719,00;-;3;5.719,00;3;-;171.570,00;171.570,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0054;WDOF27;V;Executada;07/12/2026 09:34:54.413;07/12/2026 09:35:29.713;5.713,00;5.725,50;5;5.725,50;5;-;285.650,00;286.275,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico
+XP;0000000;Fulano de Tal;ORD0055;WDOF27;V;Cancelada;07/12/2026 09:07:02.893;07/12/2026 09:30:47.304;5.773,50;-;2;-;-;-;115.470,00;-;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0056;WDOF27;V;Executada;07/12/2026 09:07:02.893;07/12/2026 09:30:47.273;5.723,50;5.728,50;2;5.728,50;2;-;114.470,00;114.570,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0057;WDOF27;V;Cancelada;07/12/2026 09:07:02.893;07/12/2026 09:14:03.941;5.722,50;5.727,50;3;-;-;-;171.675,00;-;Hoje;-;Normal;;-;Stop Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0058;WDOF27;V;Executada;07/12/2026 09:07:02.893;07/12/2026 09:14:03.878;5.743,50;-;3;5.743,50;3;-;172.305,00;172.305,00;Hoje;-;Normal;;-;Limite;-;BMF;Estratégia
+XP;0000000;Fulano de Tal;ORD0059;WDOF27;C;Executada;07/12/2026 09:07:01.624;07/12/2026 09:07:02.877;5.746,00;5.733,50;5;5.733,50;5;-;287.300,00;286.675,00;Hoje;-;Normal;;-;Limite;-;BMF;Gráfico

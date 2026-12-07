@@ -62,7 +62,7 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
     ctx.config.symbols.map((s) => s.symbol),
     opts.map,
   );
-  const result = importJournalFills(ctx.dataDir, fills);
+  const result = importJournalFills(ctx.dataDir, fills, { layout: parsed.layout });
   const tagged = await refreshTradeTagsFromJournal(ctx.store, ctx.config);
 
   console.log(
@@ -80,13 +80,33 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
         .join(" · ")}`,
     ),
   );
-  if (parsed.skipped.length > 0) {
-    console.log(pc.yellow(`  ${parsed.skipped.length} row(s) skipped:`));
-    for (const s of parsed.skipped.slice(0, 10)) {
+  const notExecuted = parsed.skipped.filter((s) => s.reason === "order not executed").length;
+  if (notExecuted > 0) {
+    console.log(
+      pc.dim(`  ${notExecuted} order(s) without a fill (cancelled or rejected) left out`),
+    );
+  }
+  const problems = parsed.skipped.filter((s) => s.reason !== "order not executed");
+  for (const r of result.replaced) {
+    console.log(
+      pc.yellow(
+        `  ${r.symbol} ${r.date}: replaced ${r.removed} fill(s) from a less precise export with ${r.added} from this file${r.notesLost > 0 ? ` (${r.notesLost} note(s) were on the replaced trades)` : ""}`,
+      ),
+    );
+  }
+  for (const k of result.kept) {
+    console.log(
+      pc.yellow(
+        `  ${k.symbol} ${k.date}: already in the journal from a more precise export; left out ${k.skipped} fill(s) of this file`,
+      ),
+    );
+  }
+  if (problems.length > 0) {
+    console.log(pc.yellow(`  ${problems.length} row(s) skipped:`));
+    for (const s of problems.slice(0, 10)) {
       console.log(pc.yellow(`    line ${s.line}: ${s.reason}`));
     }
-    if (parsed.skipped.length > 10)
-      console.log(pc.yellow(`    … ${parsed.skipped.length - 10} more`));
+    if (problems.length > 10) console.log(pc.yellow(`    … ${problems.length - 10} more`));
   }
   for (const c of checks) {
     if (c.status === "ok") {

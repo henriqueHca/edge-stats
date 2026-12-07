@@ -63,6 +63,7 @@ const SKIP_REASONS_PT: Record<string, string> = {
   "position still open (no exit time)": "posição ainda aberta",
   "no symbol (summary or blank row)": "linha de total ou em branco",
   "no executed quantity": "sem quantidade executada",
+  "order not executed": "ordem não executada",
   "no quantity": "sem quantidade",
   "no valid price": "sem preço válido",
   "entry or exit time not recognized": "horário de entrada ou saída não reconhecido",
@@ -290,14 +291,41 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
               ))}
             </div>
           ) : null}
-          {result.skipped.length > 0 ? (
+          {result.replaced.map((r) => (
+            <div key={`r-${r.symbol}-${r.date}`} className="mt-2 text-xs text-warning">
+              {r.symbol} em {fmtDate(r.date)}: substituí {r.removed} execuções de um arquivo menos
+              preciso (relatório de operações) pelas {r.added} deste arquivo
+              {r.notesLost > 0
+                ? `; ${r.notesLost} anotação(ões) estavam nos trades substituídos e precisam ser refeitas`
+                : ""}
+              .
+            </div>
+          ))}
+          {result.kept.map((k) => (
+            <div key={`k-${k.symbol}-${k.date}`} className="mt-2 text-xs text-muted-foreground">
+              {k.symbol} em {fmtDate(k.date)}: já está no diário vindo de um arquivo mais preciso
+              (lista de ordens); deixei de fora as {k.skipped} execuções deste arquivo para não
+              contar em dobro.
+            </div>
+          ))}
+          {result.skipped.some((s) => s.reason === "order not executed") ? (
+            <div className="mt-2 text-xs text-muted-foreground">
+              {result.skipped.filter((s) => s.reason === "order not executed").length} ordens sem
+              execução (canceladas ou rejeitadas) ficaram de fora.
+            </div>
+          ) : null}
+          {result.skipped.some((s) => s.reason !== "order not executed") ? (
             <div className="mt-2 text-xs text-warning">
-              {result.skipped.length} linha(s) ignorada(s):{" "}
+              {result.skipped.filter((s) => s.reason !== "order not executed").length} linha(s)
+              ignorada(s):{" "}
               {result.skipped
+                .filter((s) => s.reason !== "order not executed")
                 .slice(0, 5)
                 .map((s) => `linha ${s.line} (${SKIP_REASONS_PT[s.reason] ?? s.reason})`)
                 .join("; ")}
-              {result.skipped.length > 5 ? "; …" : ""}
+              {result.skipped.filter((s) => s.reason !== "order not executed").length > 5
+                ? "; …"
+                : ""}
             </div>
           ) : null}
         </div>

@@ -141,6 +141,12 @@ const ALIASES = {
     "data e hora",
     "data hora execucao",
     "executado em",
+    // Order lists (Profit "Lista de Ordens"): an executed order's last
+    // update is its fill; creation is when it was placed, which for a
+    // bracket's stop or target can be long before it filled.
+    "ultima atualizacao",
+    "data ultima atualizacao",
+    "atualizacao",
     "criacao",
     "datetime",
     "date time",
@@ -493,6 +499,8 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
     if (idx !== undefined && idx >= 0) columns[name] = rawHeaders[idx] ?? "";
   }
   const fees = feeColumns(headers);
+  // Order lists carry every order; a cancelled or rejected one has no fill.
+  const statusIdx = headers.indexOf("status");
   if (fees.length > 0) columns.fee = fees.map((i) => rawHeaders[i]).join(" + ");
 
   const fills: TradeFill[] = [];
@@ -525,7 +533,7 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
       }
       const qty = parseNumber(at(cells, c.quantity), decimal);
       if (qty === null || qty === 0) {
-        skip("no executed quantity");
+        skip(statusIdx >= 0 ? "order not executed" : "no executed quantity");
         continue;
       }
       const price = parseNumber(at(cells, c.price), decimal);

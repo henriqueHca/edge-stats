@@ -170,6 +170,8 @@ export interface JournalImportResult {
   skipped: { line: number; reason: string }[];
   multipliers: MultiplierCheck[];
   taggedDays: number | null;
+  replaced: { symbol: string; date: string; removed: number; added: number; notesLost: number }[];
+  kept: { symbol: string; date: string; skipped: number }[];
 }
 
 export interface BarsImportResult {

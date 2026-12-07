@@ -42,6 +42,13 @@ export interface JournalFill {
   executedAt: string;
   /** Where the fill came from (file name + content hash). */
   source: string;
+  /**
+   * The kind of file it came from: one row per execution ("fills", e.g. an
+   * order list) or one row per operation ("round-trips", e.g. a performance
+   * report, with rounded average prices and minute times). Absent on fills
+   * imported before this was recorded.
+   */
+  layout?: "fills" | "round-trips";
 }
 
 export interface ContractSettings {
