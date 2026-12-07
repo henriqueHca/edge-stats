@@ -97,6 +97,21 @@ export class Store {
     return globs;
   }
 
+  /** The bar sizes stored for a symbol, finest first (1m before 5m before 1h). */
+  barTimeframes(symbol: string): string[] {
+    const dir = join(this.barsDir, `symbol=${symbol}`);
+    if (!existsSync(dir)) return [];
+    const ms = (tf: string): number => {
+      const m = /^(\d+)(m|h|d)$/.exec(tf);
+      if (!m) return Number.POSITIVE_INFINITY;
+      return Number(m[1]) * (m[2] === "m" ? 60_000 : m[2] === "h" ? 3_600_000 : 86_400_000);
+    };
+    return readdirSync(dir)
+      .filter((name) => name.startsWith("tf=") && statSync(join(dir, name)).isDirectory())
+      .map((name) => name.slice(3))
+      .sort((a, b) => ms(a) - ms(b));
+  }
+
   async run(sql: string): Promise<void> {
     await this.conn.run(sql);
   }
@@ -183,7 +198,13 @@ export class Store {
     const fresh = (afterTs === null ? rows : rows.filter((r) => r.ts > afterTs))
       .slice()
       .sort((a, b) => a.ts - b.ts)
-      .filter((r, i, arr) => i === 0 || r.ts !== arr[i - 1]?.ts || r.symbol !== arr[i - 1]?.symbol);
+      .filter(
+        (r, i, arr) =>
+          i === 0 ||
+          r.ts !== arr[i - 1]?.ts ||
+          r.symbol !== arr[i - 1]?.symbol ||
+          r.tf !== arr[i - 1]?.tf,
+      );
     const skipped = rows.length - fresh.length;
     if (fresh.length === 0) return { inserted: 0, skipped, minTs: null, maxTs: null };
 
@@ -222,6 +243,12 @@ export class Store {
       minTs: first ? first.ts : null,
       maxTs: last ? last.ts : null,
     };
+  }
+
+  /** Drop every bar size of a symbol (rebuild-on-sync sources). */
+  async dropSymbolBars(symbol: string): Promise<void> {
+    rmSync(join(this.barsDir, `symbol=${symbol}`), { recursive: true, force: true });
+    await this.refreshBarsView();
   }
 
   /** Drop all bars for a symbol (full re-sync path). */

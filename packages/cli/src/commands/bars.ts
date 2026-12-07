@@ -5,7 +5,9 @@
   becomes a configured B3 symbol on the `profit` adapter if it is not one
   yet; those symbols re-sync from the folder. The dashboard's upload calls
   the same function. Afterwards the journal can draw your trades over
-  their bars and measure how far price went against and for you.
+  their bars and measure how far price went against and for you. Exports
+  of any intraday size work (1 and 5 minutes side by side); each size is
+  its own series and the journal reads the finest one covering a trade.
 */
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { basename } from "node:path";
@@ -33,9 +35,8 @@ export interface BarSymbolResult {
   configured: boolean;
   /** Set when the symbol exists on another adapter, so the exports are kept but not used. */
   conflict: string | null;
-  bars: number;
-  from: string | null;
-  to: string | null;
+  /** Bars in the store per bar size, finest first. */
+  timeframes: { tf: string; bars: number; from: string | null; to: string | null }[];
 }
 
 export interface BarCoverage {
@@ -118,25 +119,32 @@ export async function importBarFiles(
   if (toSync.length > 0) {
     const summary = await syncSymbols(ctx.store, ctx.config, { symbols: toSync, log });
     for (const s of summary.symbols) {
-      const range = await ctx.store.one(
-        `SELECT min(ts) AS lo, max(ts) AS hi FROM bars WHERE symbol = '${s.symbol.replaceAll("'", "''")}'`,
+      const rows = await ctx.store.all(
+        `SELECT tf, count(*) AS n, min(ts) AS lo, max(ts) AS hi FROM bars
+         WHERE symbol = '${s.symbol.replaceAll("'", "''")}' GROUP BY tf`,
       );
       const day = (v: unknown): string | null =>
         typeof v === "number" || typeof v === "bigint"
           ? new Date(Number(v)).toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" })
           : null;
+      const order = ctx.store.barTimeframes(s.symbol);
       symbols.push({
         symbol: s.symbol,
         configured: added.some((a) => a.symbol === s.symbol),
         conflict: null,
-        bars: s.barsInserted,
-        from: day(range?.lo),
-        to: day(range?.hi),
+        timeframes: rows
+          .map((r) => ({
+            tf: String(r.tf),
+            bars: Number(r.n),
+            from: day(r.lo),
+            to: day(r.hi),
+          }))
+          .sort((a, b) => order.indexOf(a.tf) - order.indexOf(b.tf)),
       });
     }
   }
   for (const [symbol, conflict] of conflicts) {
-    symbols.push({ symbol, configured: false, conflict, bars: 0, from: null, to: null });
+    symbols.push({ symbol, configured: false, conflict, timeframes: [] });
   }
 
   const coverage: BarCoverage[] = [];
@@ -170,8 +178,11 @@ export async function runBarsImport(ctx: CliContext, paths: string[]): Promise<v
       continue;
     }
     console.log(
-      `${pc.bold(s.symbol)}  ${s.bars} bars in the store · ${s.from} → ${s.to}${s.configured ? pc.dim(" (added to edge-stats.config.json)") : ""}`,
+      `${pc.bold(s.symbol)}${s.configured ? pc.dim(" (added to edge-stats.config.json)") : ""}`,
     );
+    for (const t of s.timeframes) {
+      console.log(`  ${t.tf.padEnd(4)} ${t.bars} bars in the store · ${t.from} → ${t.to}`);
+    }
   }
   for (const c of result.coverage) {
     const line = `  journal: ${c.withBars} of ${c.trades} ${c.symbol} trades have bars`;

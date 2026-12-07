@@ -285,8 +285,13 @@ forming takes its final values from the later file). With several
 contracts of one root, each trading day comes from the contract that
 traded the most that day, and every bar keeps its contract, so the journal
 measures each trade only against bars of the contract it was executed in.
-Profit Pro charts hold about 50,000 bars, roughly three months of WIN in
-1 minute; export again before they scroll away.
+Any intraday size imports: 1-minute and 5-minute exports of the same
+contract live side by side as separate series (`tf=1m`, `tf=5m`), and the
+journal draws and measures each trade on the finest size that covers it.
+Profit Pro charts hold about 50,000 bars: roughly three months of WIN in
+1 minute, over a year in 5 minutes. A 5-minute export is the cheap way to
+cover older trades; MAE/MFE measured on it are a looser bound. Queries and
+derived session features keep reading the symbol's configured `tf`.
 
 ## IBKR (planned)
 
