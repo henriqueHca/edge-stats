@@ -456,3 +456,86 @@ describe("Profit operations report (anonymized real export)", () => {
     expect(parseDuration("soon")).toBeNull();
   });
 });
+
+describe("Profit order list (anonymized real export)", () => {
+  // Every order of the day, executed or not, with bracket ("Estratégia")
+  // stops and targets that are created with the entry and fill later.
+  const bytes = readFileSync(join(import.meta.dirname, "fixtures", "profit-ordens.csv"));
+  const parsed = parseFillsCsv(decodeStatement(bytes));
+
+  it("reads executed orders at their fill time, not their creation time", () => {
+    expect(parsed.layout).toBe("fills");
+    expect(parsed.columns).toMatchObject({
+      quantity: "Qtd Executada",
+      price: "Preço Médio",
+      dateTime: "Última Atualização",
+    });
+    expect(parsed.fills).toHaveLength(33);
+    expect(parsed.skipped).toHaveLength(26);
+    expect(new Set(parsed.skipped.map((s) => s.reason))).toEqual(new Set(["order not executed"]));
+    // A sell stop placed at 16:34:41.776 that filled at 17:01:28.304.
+    expect(parsed.fills.some((x) => x.executedAt === "2026-12-07T20:01:28.304Z")).toBe(true);
+    // (16:34:41.776 is when the buy that opened that position filled.)
+    const at1634 = parsed.fills.filter((x) => x.executedAt === "2026-12-07T19:34:41.776Z");
+    expect(at1634.map((x) => x.side)).toEqual(["buy"]);
+  });
+
+  it("rebuilds the day's WDO trades", () => {
+    const trips = buildRoundTrips(
+      toJournalFills(parsed.fills, { source: "ordens", storeSymbols: [] }),
+      settings,
+    );
+    // multiplier 10: +4 × 5, +6.1875 × 8, +7.4375 × 8, and 13 contracts scaled out to 17:01
+    expect(trips.map((t) => [t.direction, t.quantity, t.grossPnl])).toEqual([
+      ["long", 5, 200],
+      ["short", 8, 495],
+      ["short", 8, 595],
+      ["long", 13, 1375],
+    ]);
+    expect(trips.at(-1)?.exitAt).toBe("2026-12-07T20:01:28.304Z");
+  });
+});
+
+describe("the same day from two kinds of export", () => {
+  // An operations report rounds to the minute; an order list has the fills.
+  const report = fills([
+    f("buy", 1, 100, "2025-12-03T13:00:00Z"),
+    f("sell", 1, 110, "2025-12-03T13:30:00Z"),
+  ]);
+  const orders = fills([
+    f("buy", 1, 100, "2025-12-03T13:00:12.250Z"),
+    f("sell", 1, 110, "2025-12-03T13:30:41.500Z"),
+  ]);
+  const otherDay = fills([
+    f("buy", 1, 100, "2025-12-04T13:00:12.250Z"),
+    f("sell", 1, 105, "2025-12-04T13:10:00.100Z"),
+  ]);
+
+  it("lets an order list replace a report's day", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-overlap-"));
+    importJournalFills(dir, report, { layout: "round-trips" });
+    saveTripNote(dir, report[0]!.id, { setup: "Rompimento" });
+    const r = importJournalFills(dir, [...orders, ...otherDay], { layout: "fills" });
+    expect(r).toMatchObject({ added: 4, total: 4, kept: [] });
+    expect(r.replaced).toEqual([
+      { symbol: "WIN", date: "2025-12-03", removed: 2, added: 2, notesLost: 1 },
+    ]);
+    expect(loadJournal(dir).fills.map((x) => x.layout)).toEqual([
+      "fills",
+      "fills",
+      "fills",
+      "fills",
+    ]);
+  });
+
+  it("leaves out a report's day the order list already covers", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-overlap-"));
+    importJournalFills(dir, orders, { layout: "fills" });
+    const r = importJournalFills(dir, report, { layout: "round-trips" });
+    expect(r).toMatchObject({ added: 0, total: 2, replaced: [] });
+    expect(r.kept).toEqual([{ symbol: "WIN", date: "2025-12-03", skipped: 2 }]);
+    // the same file again is plain deduplication, not a conflict
+    const again = importJournalFills(dir, orders, { layout: "fills" });
+    expect(again).toMatchObject({ added: 0, duplicates: 2, replaced: [], kept: [] });
+  });
+});

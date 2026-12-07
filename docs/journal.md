@@ -61,6 +61,30 @@ have no times, so trades within a day cannot be ordered from them.
   per-contract cost with `edgestats journal config --fee WIN=… --fee WDO=…`
   or the page's settings.
 
+### Profit order list
+
+Profit's order list (`Corretora;Conta;Titular;ClOrdID;Ativo;Lado;Status;Criação;Última Atualização;Preço;Preço Stop;Qtd;Preço Médio;Qtd Executada;…;Tipo de Ordem;…;Origem`)
+is the more precise source: one row per order, each fill at its real
+average price and to the millisecond.
+
+- An executed order is read at `Última Atualização`, when it filled, with
+  `Qtd Executada` at `Preço Médio`. `Criação` is when it was placed: a
+  bracket's stop or target is created with the entry and can fill much
+  later.
+- Cancelled and rejected orders have no fill; they are counted and left
+  out.
+- It covers the days the export covers (Profit's list is usually one day).
+
+### Two exports of the same day
+
+The operations report and the order list of the same day never share fill
+ids (one prints rounded averages to the minute, the other each fill to the
+millisecond), so importing both would count every trade twice. When an
+import brings a symbol-day the journal already has, with no fill in common,
+the more precise kind wins: an order list replaces a report's day (notes on
+the replaced trades are reported, since their trades change), and a report's
+day is left out where an order list already covers it.
+
 Re-importing the same file adds nothing: a fill's id hashes its content and
 its position among identical fills. Import overlapping statements freely.
 

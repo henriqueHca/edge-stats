@@ -65,6 +65,7 @@ const fillSchema = z.object({
   fee: z.number(),
   executedAt: z.string(),
   source: z.string(),
+  layout: z.enum(["fills", "round-trips"]).optional(),
 });
 
 export const tripNoteSchema = z
@@ -130,17 +131,98 @@ export interface ImportFillsResult {
   duplicates: number;
   total: number;
   symbols: string[];
+  /**
+   * Symbol-days the journal already had from a different export (no fill in
+   * common), where this import's file is the more precise kind and replaced
+   * them: an order list beats an operations report.
+   */
+  replaced: { symbol: string; date: string; removed: number; added: number; notesLost: number }[];
+  /** Symbol-days kept from the earlier, at least as precise export; this file's fills for them were left out. */
+  kept: { symbol: string; date: string; skipped: number }[];
 }
 
-/** Merge fills into the journal; fills already present (same id) are skipped. */
-export function importJournalFills(dataDir: string, incoming: JournalFill[]): ImportFillsResult {
+const LAYOUT_RANK = { fills: 2, "round-trips": 1 } as const;
+
+function layoutRank(layout: JournalFill["layout"]): number {
+  return layout === undefined ? 0 : LAYOUT_RANK[layout];
+}
+
+/**
+ * Merge fills into the journal; fills already present (same id) are skipped.
+ *
+ * The same day can arrive in two kinds of export: an operations report
+ * (one row per operation, minute times, rounded averages) and an order
+ * list (one row per execution, to the millisecond). Their fills never
+ * share ids, so merging both would count every trade twice. When a
+ * symbol-day is already in the journal and this import has no fill in
+ * common with it, the more precise kind wins: an order list replaces a
+ * report's day, and a report's day is left out where the journal already
+ * has it. Notes on replaced trades are dropped from view (their trade
+ * ids change) and counted in the result.
+ */
+export function importJournalFills(
+  dataDir: string,
+  incoming: JournalFill[],
+  opts: { layout?: "fills" | "round-trips"; timeZone?: string } = {},
+): ImportFillsResult {
   const dir = journalDir(dataDir);
   mkdirSync(dir, { recursive: true });
-  const { fills } = loadJournal(dataDir);
+  const { fills: existing, notes, settings } = loadJournal(dataDir);
+  const zone = opts.timeZone ?? settings.timeZone;
+  const dayKey = (f: JournalFill): string =>
+    `${f.symbol}|${DateTime.fromISO(f.executedAt, { zone }).toISODate() ?? ""}`;
+  const tagged = incoming.map((f) => (opts.layout ? { ...f, layout: opts.layout } : f));
+  const existingIds = new Set(existing.map((f) => f.id));
+
+  const byKey = <T extends JournalFill>(list: T[]): Map<string, T[]> => {
+    const m = new Map<string, T[]>();
+    for (const f of list) {
+      const k = dayKey(f);
+      const arr = m.get(k) ?? [];
+      arr.push(f);
+      m.set(k, arr);
+    }
+    return m;
+  };
+  const oldDays = byKey(existing);
+  const newDays = byKey(tagged);
+
+  const replaced: ImportFillsResult["replaced"] = [];
+  const kept: ImportFillsResult["kept"] = [];
+  const dropKeys = new Set<string>();
+  const skipKeys = new Set<string>();
+  for (const [key, mine] of newDays) {
+    const theirs = oldDays.get(key);
+    if (!theirs || mine.some((f) => existingIds.has(f.id))) continue;
+    const [symbol = "", date = ""] = key.split("|");
+    const oldRank = Math.max(...theirs.map((f) => layoutRank(f.layout)));
+    const newRank = layoutRank(opts.layout);
+    if (newRank > oldRank) {
+      dropKeys.add(key);
+      const oldIds = new Set(theirs.flatMap((f) => [f.id, `${f.id}-r`]));
+      replaced.push({
+        symbol,
+        date,
+        removed: theirs.length,
+        added: mine.length,
+        notesLost: Object.keys(notes).filter((id) => oldIds.has(id)).length,
+      });
+    } else {
+      skipKeys.add(key);
+      kept.push({ symbol, date, skipped: mine.length });
+    }
+  }
+
+  const fills = existing.filter((f) => !dropKeys.has(dayKey(f)));
   const ids = new Set(fills.map((f) => f.id));
   let added = 0;
-  for (const f of incoming) {
-    if (ids.has(f.id)) continue;
+  let duplicates = 0;
+  for (const f of tagged) {
+    if (skipKeys.has(dayKey(f))) continue;
+    if (ids.has(f.id)) {
+      duplicates += 1;
+      continue;
+    }
     ids.add(f.id);
     fills.push(f);
     added += 1;
@@ -149,9 +231,13 @@ export function importJournalFills(dataDir: string, incoming: JournalFill[]): Im
   writeJson(join(dir, "fills.json"), { version: 1, fills });
   return {
     added,
-    duplicates: incoming.length - added,
+    duplicates,
     total: fills.length,
     symbols: [...new Set(incoming.map((f) => f.symbol))].sort(),
+    replaced: replaced.sort(
+      (a, b) => a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol),
+    ),
+    kept: kept.sort((a, b) => a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol)),
   };
 }
 

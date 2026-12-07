@@ -274,7 +274,7 @@ export function buildApp(ctx: CliContext): Hono {
       ctx.config.symbols.map((s) => s.symbol),
       body.map ?? {},
     );
-    const result = importJournalFills(ctx.dataDir, fills);
+    const result = importJournalFills(ctx.dataDir, fills, { layout: parsed.layout });
     const taggedDays =
       fills.length > 0 ? await refreshTradeTagsFromJournal(ctx.store, ctx.config) : null;
     return c.json({

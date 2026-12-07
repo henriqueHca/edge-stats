@@ -8,6 +8,13 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- Journal: Profit order lists import at each order's fill time
+  (`Última Atualização`) instead of its creation time, so a bracket's stop
+  or target lands when it filled; orders without a fill are counted as such.
+  When a symbol-day arrives from two kinds of export, the more precise one
+  (one row per execution over one row per operation) is kept instead of
+  counting the day twice; fills now record their file's layout.
+
 - `profit` adapter and `edgestats bars import`: intraday bars exported from
   Profit (Nelogica) charts, one file per contract, become a B3 symbol per
   root (WIN, WDO, BIT, …), rebuilt from `<dataDir>/imports/profit/` on each
