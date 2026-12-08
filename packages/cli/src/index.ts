@@ -18,20 +18,24 @@ import {
   renderDslError,
   runPreset,
   runQuery,
+  SyncFailedError,
   syncSymbols,
   findSymbol,
   type ExportFormat,
+  type SyncSummary,
 } from "@luxalgo/edge-stats";
 import { openContext } from "./context";
 import { runInit } from "./commands/init";
 import { runBench } from "./commands/bench";
-import { runBarsImport } from "./commands/bars";
+import { runBarsDrop, runBarsImport } from "./commands/bars";
 import { runTradesImport, runTradesStatus } from "./commands/trades";
 import {
   runJournalConfig,
   runJournalImport,
   runJournalList,
   runJournalNote,
+  runJournalRemove,
+  runJournalSources,
   runJournalStats,
 } from "./commands/journal";
 import { runLiveAlerts, runLiveOnce, runLiveReplay, runLiveWatch } from "./commands/live";
@@ -106,11 +110,20 @@ program
   .action(async (opts: { symbol?: string[]; full: boolean }) => {
     const ctx = await openContext(dirOpt());
     try {
-      const summary = await syncSymbols(ctx.store, ctx.config, {
-        symbols: opts.symbol,
-        full: opts.full,
-        log: (msg) => console.log(pc.dim(msg)),
-      });
+      let summary: SyncSummary;
+      let failure: SyncFailedError | null = null;
+      try {
+        summary = await syncSymbols(ctx.store, ctx.config, {
+          symbols: opts.symbol,
+          full: opts.full,
+          log: (msg) => console.log(pc.dim(msg)),
+        });
+      } catch (err) {
+        if (!(err instanceof SyncFailedError)) throw err;
+        // The other symbols synced: show them, then what failed.
+        failure = err;
+        summary = err.summary;
+      }
       for (const s of summary.symbols) {
         console.log(`${s.symbol}: +${s.barsInserted} bars (adapter ${s.adapter})`);
       }
@@ -121,6 +134,7 @@ program
             .join(", ")}`,
         ),
       );
+      if (failure !== null) fail(`sync failed for:\n${failure.message}`);
     } catch (err) {
       handleError(err);
     } finally {
@@ -367,6 +381,31 @@ bars
     }
   });
 
+bars
+  .command("drop <symbol>")
+  .description(
+    "remove a symbol's stored bars on purpose (every size and contract); its export files stay",
+  )
+  .action(async (symbol: string) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      await runBarsDrop(ctx, symbol);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
+/** Fails on a zone name Intl does not know (a typo would shift every trade's hours). */
+function checkZone(zone: string): void {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+  } catch {
+    fail(`--tz: unknown time zone '${zone}' (use an IANA name like America/Sao_Paulo)`);
+  }
+}
+
 const journal = program
   .command("journal")
   .description("trade journal: your round trips, results, setups and notes");
@@ -390,6 +429,7 @@ journal
         if (opts.decimal !== undefined && opts.decimal !== "," && opts.decimal !== ".") {
           fail("--decimal wants , or .");
         }
+        if (opts.tz !== undefined) checkZone(opts.tz);
         await runJournalImport(ctx, {
           file,
           map,
@@ -498,6 +538,36 @@ journal
   );
 
 journal
+  .command("sources")
+  .description("the statement files the journal's fills came from")
+  .action(async () => {
+    const ctx = await openContext(dirOpt());
+    try {
+      runJournalSources(ctx);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
+journal
+  .command("remove <source>")
+  .description(
+    "undo an import: remove the fills one file brought (its name, hash or full source as `journal sources` lists it)",
+  )
+  .action(async (source: string) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      await runJournalRemove(ctx, source);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
+journal
   .command("config")
   .description("contract multipliers, per-contract costs and the journal time zone")
   .option("--mult <SYM=N...>", "money per point per contract (WIN=0.2, WDO=10)", collectPairs, [])
@@ -506,19 +576,23 @@ journal
   .action(async (opts: { mult: string[]; fee: string[]; tz?: string }) => {
     const ctx = await openContext(dirOpt());
     try {
-      const toNums = (pairs: string[], flag: string, min: number) => {
+      const toNums = (pairs: string[], flag: string, positive: boolean) => {
         const out: Record<string, number> = {};
         for (const [k, v] of pairs.map(splitPair)) {
-          const n = Number(v);
-          if (!Number.isFinite(n) || n < min)
-            fail(`${flag} wants SYM=number ≥ ${min}, got '${k}=${v}'`);
+          // Number("") is 0: an empty value is a typo, not a cost of zero.
+          const n = v.trim() === "" ? Number.NaN : Number(v);
+          if (!Number.isFinite(n) || (positive ? n <= 0 : n < 0))
+            fail(
+              `${flag} wants SYM=${positive ? "a number above 0" : "a number, 0 or more"} (decimal point, e.g. WIN=0.2), got '${k}=${v}'`,
+            );
           out[k.toUpperCase()] = n;
         }
         return out;
       };
+      if (opts.tz !== undefined) checkZone(opts.tz);
       runJournalConfig(ctx, {
-        mult: toNums(opts.mult, "--mult", Number.MIN_VALUE),
-        fee: toNums(opts.fee, "--fee", 0),
+        mult: toNums(opts.mult, "--mult", true),
+        fee: toNums(opts.fee, "--fee", false),
         ...(opts.tz !== undefined ? { timeZone: opts.tz } : {}),
       });
     } catch (err) {

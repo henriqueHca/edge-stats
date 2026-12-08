@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   Store,
   importJournalFills,
+  parseProfitBars,
   loadConfig,
   toJournalFills,
   type JournalView,
@@ -213,5 +214,129 @@ describe("POST /api/bars/import", () => {
     const z = view.trips.find((t) => t.rawSymbols[0] === "WINZ26" && t.tradeDate === "2026-12-01")!;
     expect(z.excursionTf).toBe("1m");
     expect(z.mae).toBe(270);
+  });
+
+  it("switches the trade chart between bar sizes, aggregating from finer imports", async () => {
+    const view = (await (await buildApp(ctx).request("/api/journal")).json()) as JournalView;
+    const z = view.trips.find((t) => t.rawSymbols[0] === "WINZ26" && t.tradeDate === "2026-12-01")!;
+    const old = view.trips.find((t) => t.tradeDate === "2026-11-30")!;
+    const chart = async (id: string, q: string) => {
+      const res = await buildApp(ctx).request(`/api/journal/trips/${id}/bars${q}`);
+      return { status: res.status, body: (await res.json()) as TripBarsResult };
+    };
+
+    // 01/12 09:22: only the 1m bars cover the trade (the 5m test export starts
+    // at 10:00), so every coarser size is built from 1m
+    const menu = (await chart(z.id, "")).body;
+    expect(menu.tf).toBe("1m");
+    expect(menu.timeframes).toEqual([
+      { tf: "1m", source: "stored", from: null },
+      { tf: "5m", source: "aggregated", from: "1m" },
+      { tf: "15m", source: "aggregated", from: "1m" },
+      { tf: "30m", source: "aggregated", from: "1m" },
+      { tf: "60m", source: "aggregated", from: "1m" },
+    ]);
+
+    // 15m from the fixture's 1m bars: the 09:15 bucket is 09:15 … 09:29
+    const m15 = (await chart(z.id, "?tf=15m")).body;
+    // (±40 bars of 15m reach the 10:00 … 10:35 5m bars, the rest is from 1m)
+    expect(m15).toMatchObject({ tf: "15m", source: "aggregated", aggregatedFrom: ["1m", "5m"] });
+    const ones = parseProfitBars(readFileSync(fixture, "latin1")).bars.filter(
+      (b) => b.ts >= Date.UTC(2026, 11, 1, 12, 15) && b.ts < Date.UTC(2026, 11, 1, 12, 30),
+    );
+    expect(m15.bars.find((b) => b.ts === Date.UTC(2026, 11, 1, 12, 15))).toEqual({
+      ts: Date.UTC(2026, 11, 1, 12, 15),
+      open: ones[0]!.open,
+      high: Math.max(...ones.map((b) => b.high)),
+      low: Math.min(...ones.map((b) => b.low)),
+      close: ones.at(-1)!.close,
+      volume: ones.reduce((a, b) => a + b.volume, 0),
+    });
+    // where the 5m export covers the trade it is read as stored
+    expect((await chart(old.id, "?tf=5m")).body).toMatchObject({ tf: "5m", source: "stored" });
+
+    // 30/11: only 5m, so 1m is unavailable and falls back to the nearest
+    const back = (await chart(old.id, "?tf=1m")).body;
+    expect(back).toMatchObject({ tf: "5m", requestedTf: "1m", source: "stored" });
+    expect(back.timeframes.find((t) => t.tf === "1m")?.source).toBe("none");
+    // 60m around the 30/11 trade: 30/11 built from 5m, 01/12 from 1m
+    const h1 = (await chart(old.id, "?tf=60m")).body;
+    expect(h1).toMatchObject({ tf: "60m", source: "aggregated", aggregatedFrom: ["1m", "5m"] });
+    expect(h1.bars.find((b) => b.ts === Date.UTC(2026, 10, 30, 13))).toMatchObject({
+      open: 179000,
+      high: 179120,
+      low: 178950,
+      close: 179070,
+      volume: 800,
+    });
+
+    // windows: the whole session, then a week back
+    const day = (await chart(z.id, "?tf=1m&window=day")).body;
+    expect(day.window).toBe("day");
+    expect(day.bars).toHaveLength(37);
+    const week = (await chart(z.id, "?tf=5m&window=week")).body;
+    expect(new Set(week.bars.map((b) => new Date(b.ts).getUTCDate()))).toEqual(new Set([30, 1]));
+
+    expect((await chart(z.id, "?tf=abc")).status).toBe(400);
+    expect((await chart(z.id, "?window=year")).status).toBe(400);
+  });
+});
+
+describe("exports that are not what they claim", () => {
+  it("refuses an asset code that is not one, before it can name a symbol or a folder", async () => {
+    const before = readFileSync(ctx.configPath, "utf8");
+    for (const code of ["../../..", "../../../..", "Q/../../ZZ", "AB,CD", "W N"]) {
+      const csv = `${code};01/12/2026;10:00:00;1,00;1,00;1,00;1,00;0;1\n`;
+      const res = await post<BarsImportResult & { error: string }>("/api/bars/import", {
+        files: [{ name: "evil.csv", base64: Buffer.from(csv).toString("base64") }],
+      });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/not an asset code/);
+    }
+    // nothing changed: config, journal and bars are all still there
+    expect(readFileSync(ctx.configPath, "utf8")).toBe(before);
+    const view = (await (await buildApp(ctx).request("/api/journal")).json()) as JournalView;
+    expect(view.trips.length).toBeGreaterThan(0);
+    expect(ctx.store.barTimeframes("WIN")).toContain("1m");
+  });
+});
+
+describe("a roll week", () => {
+  it("keeps every contract whole, so a trade is drawn over its own contract", async () => {
+    // WINV26 out-trades WINZ26 on 01/12 (three times the contracts), so the
+    // rolled WIN series takes WINV26 that day.
+    const z = parseProfitBars(readFileSync(fixture, "latin1")).bars;
+    const lines = [...z]
+      .reverse()
+      .map((b) => {
+        const local = new Date(b.ts - 3 * 3_600_000).toISOString();
+        const hhmm = local.slice(11, 19);
+        const p = (x: number) => (x - 1500).toFixed(2).replace(".", ",");
+        return `WINV26;01/12/2026;${hhmm};${p(b.open)};${p(b.high)};${p(b.low)};${p(b.close)};0;${b.volume * 3}`;
+      })
+      .join("\n");
+    const res = await post<BarsImportResult>("/api/bars/import", {
+      files: [{ name: "WINV26.csv", base64: Buffer.from(lines).toString("base64") }],
+    });
+    expect(res.status).toBe(200);
+    const rolled = await ctx.store.one(
+      `SELECT count(*) AS n FROM bars WHERE symbol = 'WIN' AND tf = '1m' AND contract = 'WINV26'`,
+    );
+    expect(Number(rolled?.n)).toBe(37);
+
+    const view = (await (await buildApp(ctx).request("/api/journal")).json()) as JournalView;
+    const trade = view.trips.find(
+      (t) => t.rawSymbols[0] === "WINZ26" && t.entryTs === Date.parse("2026-12-01T09:22:00-03:00"),
+    )!;
+    // still measured and drawn on WINZ26's own 1-minute bars
+    expect(trade).toMatchObject({ mae: 270, mfe: 25, excursionTf: "1m" });
+    const chart = (await (
+      await buildApp(ctx).request(`/api/journal/trips/${trade.id}/bars?tf=1m`)
+    ).json()) as TripBarsResult;
+    expect(chart).toMatchObject({ tf: "1m", source: "stored" });
+    expect(chart.bars.find((b) => b.ts === Date.UTC(2026, 11, 1, 12, 22))?.close).toBe(180880);
+    // and the WINV26 trade now has its bars too
+    const v = view.trips.find((t) => t.rawSymbols[0] === "WINV26")!;
+    expect(v.mae).not.toBeNull();
   });
 });

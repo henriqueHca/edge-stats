@@ -6,7 +6,111 @@ uses [semantic versioning](https://semver.org/).
 
 ## Unreleased
 
+### Security
+
+- `edgestats serve`: every API request must be addressed to a local host
+  name (stops DNS-rebinding pages from reading the journal; reads are open
+  when `serve.host` is a wildcard address). CORS matches the exact host
+  name (`localhost.example.com` is no longer localhost). Writes take only
+  JSON from a page of the same origin (localhost name and port); request
+  bodies are capped (1 MB; uploads 20 MB per statement, up to 20 bar files
+  of 20 MB, about 85 MB per upload); unexpected and file-system errors no
+  longer echo paths to the client. On a wildcard bind (`--host 0.0.0.0`)
+  reads answer on IP addresses only, and `--host` counts like
+  `serve.host`. Writes are accepted only over a loopback connection
+  (`127.0.0.1`, `::1`): headers are the sender's to write, so a program on
+  another machine could previously claim to be localhost when the
+  dashboard was served to the network.
+- Symbols name folders on disk, so config symbols are now 1-40 letters,
+  digits, `.`, `_` or `-` (no path separators, nothing DuckDB would
+  percent-encode); Profit exports must carry an asset code. A crafted
+  export could previously write or delete bars outside the symbol's
+  folder.
+
+### Fixed
+
+- Journal imports reconcile two kinds of export trade by trade instead of
+  day by day: a midday order list and an evening operations report of the
+  same day now add up instead of one dropping the other's trades. Trades
+  are cut as the journal builds them (a one-order reversal is two trades)
+  and paired one to one, closest first: a trade is replaced only by the
+  same trade (same direction, quantities and average prices, start and end
+  within 90 seconds) or, when an export caught it still open, by its
+  closed version; an overlap matching neither is kept and reported as a
+  conflict. A trade only one file has can no longer be taken for its
+  neighbour (and lost, its note moved to the wrong trade). Matching never
+  crosses a day. Notes of a replaced trade move to the trade it was paired
+  with, and are written before the old fills go. An order exported
+  partially filled and again complete (same `ClOrdID`, same day) counts
+  once, also when another day reused its number; English order lists
+  (`Filled Qty`) are recognized; order numbers of other exports are not
+  used to merge executions. Fills imported before layouts were recorded
+  get theirs when their file is imported again. A fill whose time cannot
+  be read no longer stops an import.
+- Operations reports: an operation re-entering in the minute the previous
+  one left (its printed entry falls before that exit) stays its own trade
+  instead of merging with it.
+- Profit bars: a sync whose source now returns no bars (a mistyped
+  folder) fails and keeps the stored bars, and the other symbols still
+  sync (`SyncFailedError` names the ones that failed); a rebuild whose
+  swap fails and whose undo fails too keeps the previous bars in `tmp/`
+  and says where, instead of deleting them; an export is pruned only when a
+  newer file holds every one of its bars (a shorter export arriving after
+  a fuller one no longer deletes the fuller one); a single-bar export is
+  refused, since its bar size cannot be read.
+- Journal page: `1.000` in the stop field is refused instead of read as
+  1; the trade chart shows a long trade's entry, and a trade in the last
+  bar of a long window; the detail panel scrolls
+  into view only when it is off screen. CLI: an empty `--fee` value is
+  refused.
+- Profit bars: a sync that fails half way keeps the symbol's previous bars
+  (staged rebuild); each contract is also stored as its own series, so a
+  trade in the less traded contract of a roll week keeps its bars and
+  MAE/MFE; the bar size of a thin export no longer reads as 2 or 3
+  minutes; exports covered by a newer one are pruned; the symbol's `tf`
+  follows the finest size imported; a file without the contracts column
+  warns. Bar years are partitioned in UTC.
+- Journal trade chart: the trade window aligns to the bar size; a window
+  over the bar limit shows the bars ending just after the trade (it showed
+  the start of the window, often without the trade); the toolbar marks and
+  steps from the size asked for while it loads; switching trades no longer
+  draws a trade over the previous one's bars.
+- Journal page: stop, point value and cost fields take a decimal comma
+  (`87,5`), and invalid values are flagged instead of saved as blank;
+  server messages are shown in Portuguese; a bars upload with every file
+  refused shows the per-file report; note and tag limits are shown.
+- CLI: a DuckDB lock (another process holds the store) says what to do;
+  `--tz` is checked; `--mult` explains that the value must be above 0.
+
+### Performance
+
+- Journal round trips and excursions are cached between requests (keyed on
+  the journal files, settings, calendar and bars), Profit exports are
+  parsed once per file version, and the page formats numbers and dates with
+  shared formatters, shows the trade table 200 rows at a time and redraws
+  only the hover overlay when the pointer moves over the chart. Finished
+  trades are indexed by id (a chart switch no longer scans every trade),
+  a symbol's stored bar sizes are read once per bars version, and parsed
+  Profit exports are held up to a million bars (a sync over a larger
+  folder keeps what fits instead of evicting the files it reads next), and
+  a bars upload lets the server answer between files.
+
 ### Added
+
+- Undo a journal import: `edgestats journal sources` lists the imported
+  files, `edgestats journal remove <file>` (or **Desfazer esta importação**
+  on the import report, `POST /api/journal/remove`) removes the fills one
+  file brought. `edgestats bars drop <symbol>` empties a symbol on purpose.
+
+- Journal trade chart: switch the bar size (1, 5, 15, 30, 60 minutes and any
+  imported size) and the window (around the trade, the whole session, the
+  week), with `[` / `]` to step through sizes; the choice is remembered per
+  browser. Sizes not imported are built from finer imported bars, bucket by
+  bucket with imported bars preferred; sizes with no bars for a trade are
+  disabled, and an unavailable remembered size falls back to the nearest.
+  The chart has a bar-index axis (no gaps for nights), day separators,
+  volume, a hover readout of each bar, and dotted MAE/MFE and planned-stop
+  levels. `GET /api/journal/trips/:id/bars?tf=&window=`.
 
 - Profit bars in 5 minutes (or any intraday size) alongside 1 minute: each
   size is stored as its own series, and the journal draws and measures each

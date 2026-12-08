@@ -39,6 +39,18 @@ export interface TradeFill {
   fee?: number;
   /** ISO 8601. Fills without a timestamp cannot be day-tagged. */
   executedAt?: string;
+  /**
+   * The order this fill reports, when the statement names it (an order
+   * list's ClOrdID, prefixed by the account). The same order exported
+   * again, after more of it executed, is recognized by this.
+   */
+  orderId?: string;
+  /**
+   * The time the statement printed, when the parser moved `executedAt`
+   * (to keep a report's operations apart). The fill's journal id hashes
+   * this, so an import from before the move keeps its ids.
+   */
+  printedAt?: string;
 }
 
 export const TRADE_TAGS = ["TRADED", "TRADED_WIN", "TRADED_LOSS"] as const;

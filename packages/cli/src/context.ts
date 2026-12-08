@@ -14,7 +14,21 @@ export interface CliContext {
 
 export async function openContext(dir?: string): Promise<CliContext> {
   const loaded = loadConfig(dir);
-  const store = await Store.open(loaded.dataDir);
+  let store: Store;
+  try {
+    store = await Store.open(loaded.dataDir);
+  } catch (err) {
+    // DuckDB lets one process write a database file; a second gets a lock error.
+    const message = err instanceof Error ? err.message : String(err);
+    if (/Could not set lock|Conflicting lock/.test(message)) {
+      throw new Error(
+        "the data store is open in another edgestats process (often `edgestats serve`): " +
+          "stop that process, or while the dashboard runs use its import buttons instead",
+        { cause: err },
+      );
+    }
+    throw err;
+  }
   const presets = loadPresets(presetsDir(loaded.dataDir));
   return {
     config: loaded.config,

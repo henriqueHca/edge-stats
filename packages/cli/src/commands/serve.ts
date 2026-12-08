@@ -5,10 +5,12 @@
   when present; the API is the same core surface the MCP server exposes.
 */
 import { existsSync, readFileSync } from "node:fs";
-import { join, normalize } from "node:path";
+import { isIP } from "node:net";
+import { basename, isAbsolute, join, normalize } from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import type { Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import {
   DslSyntaxError,
@@ -17,6 +19,7 @@ import {
   buildJournalView,
   checkReportedMultipliers,
   describeRegistry,
+  findTrip,
   freshness,
   getSessionBars,
   getSessions,
@@ -24,9 +27,10 @@ import {
   importJournalFills,
   journalSettingsSchema,
   listAdapters,
-  loadJournal,
+  loadJournalSettings,
   parseFillsCsv,
   refreshTradeTagsFromJournal,
+  removeJournalSource,
   saveJournalSettings,
   saveTripNote,
   toJournalFills,
@@ -40,6 +44,29 @@ import { z } from "zod";
 import type { CliContext } from "../context";
 import { importBarFiles } from "./bars";
 import { packagedDataRoot } from "../context";
+
+/*
+  Upload caps. A Profit 1-minute export of about 50,000 bars (a contract's
+  liquid months) is about 3.5 MB; 20 MB per file leaves room for a
+  continuous series over several years. A request carries files in base64,
+  which adds a third: 120 MB holds about 90 MB of files, and the page stops
+  a batch at 85 MB. A statement is text (20 million characters); its
+  request is capped at 45 MB because JSON escaping can double some
+  characters.
+*/
+const BARS_FILE_MAX_BYTES = 20_000_000;
+const BARS_IMPORT_MAX_FILES = 20;
+const BARS_IMPORT_MAX_BYTES = 120_000_000;
+const JOURNAL_CSV_MAX_CHARS = 20_000_000;
+const JOURNAL_IMPORT_MAX_BYTES = 45_000_000;
+
+/** The first problem in a rejected request body, in a sentence (field path first). */
+function describeZodError(err: z.ZodError): string {
+  const issue = err.issues[0];
+  if (!issue) return "invalid request body";
+  const path = issue.path.join(".");
+  return `invalid request body: ${path ? `${path}: ` : ""}${issue.message}`;
+}
 
 const queryBodySchema = z.object({
   dsl: z.string().optional(),
@@ -82,7 +109,7 @@ const journalQuerySchema = z.object({
 });
 
 const journalImportSchema = z.object({
-  csv: z.string().min(1).max(20_000_000),
+  csv: z.string().min(1).max(JOURNAL_CSV_MAX_CHARS),
   filename: z.string().max(200).default("upload.csv"),
   map: z.record(z.string(), z.string()).optional(),
   decimal: z.enum([",", "."]).optional(),
@@ -90,17 +117,32 @@ const journalImportSchema = z.object({
   monthFirst: z.boolean().optional(),
 });
 
+const tripBarsQuerySchema = z
+  .object({
+    tf: z
+      .string()
+      .regex(/^([1-9]\d{0,2})m$/, "tf wants minutes, e.g. 1m, 5m, 15m, 60m")
+      .optional(),
+    window: z.enum(["trade", "day", "week"]).optional(),
+  })
+  .strict();
+
 const barsImportSchema = z.object({
   files: z
     .array(
       z.object({
         name: z.string().max(200),
-        base64: z.string().min(1).max(60_000_000),
+        base64: z
+          .string()
+          .min(1)
+          .max(Math.ceil((BARS_FILE_MAX_BYTES * 4) / 3) + 4),
       }),
     )
     .min(1)
-    .max(20),
+    .max(BARS_IMPORT_MAX_FILES),
 });
+
+const journalRemoveSchema = z.object({ source: z.string().min(1).max(500) });
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -108,48 +150,142 @@ const sessionBarsQuerySchema = z.object({
   context: z.coerce.number().int().min(0).max(SESSION_BARS_MAX_CONTEXT).optional(),
 });
 
-export function buildApp(ctx: CliContext): Hono {
+/** An Origin header as a URL, or null when it is not one ("null", garbage). */
+function originUrl(origin: string): URL | null {
+  try {
+    return new URL(origin);
+  } catch {
+    return null;
+  }
+}
+
+/** Wildcard bind addresses: the user chose to serve beyond this machine. */
+const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "[::]"]);
+
+/**
+ * The address a request came from, when it came over a socket (a request
+ * built in-process, as tests do, has none).
+ */
+function remoteAddress(c: Context): string | null {
+  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  return env?.incoming?.socket?.remoteAddress ?? null;
+}
+
+/** 127.0.0.0/8 or ::1, also written as an IPv4-mapped IPv6 address. */
+function isLoopback(address: string): boolean {
+  const a = address.replace(/^::ffff:/i, "");
+  return a === "::1" || (isIP(a) === 4 && a.startsWith("127."));
+}
+
+/** An IP address written as such (a DNS-rebinding page can only use a name). */
+function isLiteralIp(host: string): boolean {
+  return isIP(host.replace(/^\[|\]$/g, "")) !== 0;
+}
+
+/**
+ * A failure's message for the browser. Node's own file and network errors
+ * (they carry a `code` like ENOENT and often a path on this machine) become
+ * a sentence pointing at the terminal, where the full error is printed; the
+ * engine's own messages, which say what was wrong with the input, pass.
+ */
+export function publicMessage(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (!(err instanceof Error) || (typeof code === "string" && /^E[A-Z]+$/.test(code))) {
+    console.error(err);
+    return "the server could not read or write a file; the details are in the terminal running edgestats serve";
+  }
+  return err.message;
+}
+
+/**
+ * The API for one `serve`. `bindHost` is the address the server listens on
+ * (the --host flag or serve.host); it decides who may read.
+ */
+export function buildApp(ctx: CliContext, bindHost: string = ctx.config.serve.host): Hono {
   const app = new Hono();
-  app.use(
-    "/api/*",
-    cors({
-      origin: (origin) =>
-        origin?.startsWith("http://localhost") || origin?.startsWith("http://127.0.0.1")
-          ? origin
-          : undefined,
-    }),
-  );
+  const allowedHosts = new Set([...LOCAL_HOSTS, bindHost]);
+  const servesBeyondLocalhost = WILDCARD_HOSTS.has(bindHost);
 
   /*
-    Journal writes change files in the data directory, so they only accept
-    JSON (which makes a browser send a CORS preflight that other origins
-    fail), only from a localhost page, and only when the request was
-    addressed to a local host name (a DNS-rebinding page addresses its own).
+    The API holds your trades and writes files in your data directory, and
+    any website you visit can send requests to 127.0.0.1. So:
+    - a request must be addressed to a local host name or the bind address
+      (a DNS-rebinding page addresses its own name); when the bind address
+      is a wildcard (you chose to serve your network) reads also answer on
+      any IP address, never on a name;
+    - a page may only read responses or write from its own origin, which
+      must be on a localhost name: same host name and same port as the
+      request (the dashboard served here, or the Vite dev server that
+      proxies to it). Another program on another localhost port is turned
+      away, and http://localhost.example.com is not localhost;
+    - every write (any method but GET/HEAD/OPTIONS) takes only JSON, which
+      makes a browser send a CORS preflight that other origins fail, and
+      only from this computer: the connection's own address must be a
+      loopback one. Headers (Host, Origin) are the sender's to write, so
+      when you serve your network a program on another machine could
+      claim to be localhost; the socket address it cannot fake.
   */
-  const allowedHosts = new Set([...LOCAL_HOSTS, ctx.config.serve.host]);
-  app.use("/api/journal/*", async (c, next) => {
-    if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS") {
+  const sameLocalOrigin = (origin: string, requestUrl: string): boolean => {
+    const o = originUrl(origin);
+    if (o === null || !LOCAL_HOSTS.has(o.hostname)) return false;
+    const req = new URL(requestUrl);
+    return o.host === req.host;
+  };
+  app.use("/api/*", async (c, next) => {
+    const host = new URL(c.req.url).hostname;
+    const write = c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS";
+    const known = allowedHosts.has(host);
+    if (!known && (write || !servesBeyondLocalhost || !isLiteralIp(host))) {
+      return c.json({ error: "the API only answers on a local host name" }, 403);
+    }
+    if (write) {
+      const from = remoteAddress(c);
+      if (from !== null && !isLoopback(from)) {
+        return c.json(
+          {
+            error:
+              "API writes are only accepted from this computer: open the dashboard at http://localhost to import or edit",
+          },
+          403,
+        );
+      }
       const type = c.req.header("content-type") ?? "";
       if (!type.toLowerCase().startsWith("application/json")) {
-        return c.json({ error: "journal writes take application/json" }, 415);
+        return c.json({ error: "API writes take application/json" }, 415);
       }
       const origin = c.req.header("origin");
-      if (origin !== undefined) {
-        let originHost: string;
-        try {
-          originHost = new URL(origin).hostname;
-        } catch {
-          originHost = "";
-        }
-        if (!LOCAL_HOSTS.has(originHost)) {
-          return c.json({ error: "journal writes are only accepted from a localhost page" }, 403);
-        }
-      }
-      if (!allowedHosts.has(new URL(c.req.url).hostname)) {
-        return c.json({ error: "journal writes are only accepted on a local host name" }, 403);
+      if (origin !== undefined && !sameLocalOrigin(origin, c.req.url)) {
+        return c.json(
+          {
+            error:
+              "API writes are only accepted from the dashboard served here, opened at a localhost address",
+          },
+          403,
+        );
       }
     }
     await next();
+  });
+  app.use(
+    "/api/*",
+    cors({
+      origin: (origin, c) => (sameLocalOrigin(origin, c.req.url) ? origin : undefined),
+    }),
+  );
+
+  // Request bodies are capped before they are read: the uploads at what
+  // their schemas allow, everything else at 1 MB.
+  const limit = (maxSize: number) =>
+    bodyLimit({
+      maxSize,
+      onError: (c) =>
+        c.json({ error: `request too large (over ${Math.round(maxSize / 1_000_000)} MB)` }, 413),
+    });
+  app.use("/api/bars/import", limit(BARS_IMPORT_MAX_BYTES));
+  app.use("/api/journal/import", limit(JOURNAL_IMPORT_MAX_BYTES));
+  app.use("/api/*", async (c, next) => {
+    if (c.req.path === "/api/bars/import" || c.req.path === "/api/journal/import") return next();
+    return limit(1_000_000)(c, next);
   });
 
   app.onError((err, c) => {
@@ -163,10 +299,17 @@ export function buildApp(ctx: CliContext): Hono {
       );
     }
     if (err instanceof z.ZodError) {
-      return c.json({ error: "invalid request body", issues: err.issues }, 400);
+      return c.json({ error: describeZodError(err), issues: err.issues }, 400);
     }
+    // Unexpected: the full error (paths included) stays in this terminal.
     console.error(err);
-    return c.json({ error: err instanceof Error ? err.message : "internal error" }, 500);
+    return c.json(
+      {
+        error:
+          "unexpected error on the server; the details are in the terminal running edgestats serve",
+      },
+      500,
+    );
   });
 
   app.get("/api/health", async (c) =>
@@ -229,15 +372,15 @@ export function buildApp(ctx: CliContext): Hono {
     return c.json(await buildJournalView(ctx.dataDir, ctx.config, ctx.store, opts));
   });
   app.get("/api/journal/trips/:id/bars", async (c) => {
-    const result = await getTripBars(ctx.dataDir, ctx.config, ctx.store, c.req.param("id"));
+    const q = tripBarsQuerySchema.parse(c.req.query());
+    const result = await getTripBars(ctx.dataDir, ctx.config, ctx.store, c.req.param("id"), q);
     if (result === null) return c.json({ error: "no trade with this id" }, 404);
     return c.json(result);
   });
   app.put("/api/journal/trips/:id/note", async (c) => {
     const note = tripNoteSchema.parse(await c.req.json());
     const id = c.req.param("id");
-    const view = await buildJournalView(ctx.dataDir, ctx.config, null);
-    if (!view.trips.some((t) => t.id === id))
+    if ((await findTrip(ctx.dataDir, ctx.config, null, id)) === null)
       return c.json({ error: "no trade with this id" }, 404);
     return c.json({ note: saveTripNote(ctx.dataDir, id, note) });
   });
@@ -247,12 +390,12 @@ export function buildApp(ctx: CliContext): Hono {
       return c.json({ settings: saveJournalSettings(ctx.dataDir, patch) });
     } catch (err) {
       if (err instanceof z.ZodError) throw err;
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      return c.json({ error: publicMessage(err) }, 400);
     }
   });
   app.post("/api/journal/import", async (c) => {
     const body = journalImportSchema.parse(await c.req.json());
-    const { settings } = loadJournal(ctx.dataDir);
+    const settings = loadJournalSettings(ctx.dataDir);
     let parsed: ReturnType<typeof parseFillsCsv>;
     try {
       parsed = parseFillsCsv(body.csv, {
@@ -261,10 +404,11 @@ export function buildApp(ctx: CliContext): Hono {
         ...(body.decimal !== undefined ? { decimal: body.decimal } : {}),
       });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      return c.json({ error: publicMessage(err) }, 400);
     }
+    const source = `${body.filename.replace(/[^\w.\- ]/g, "_")} (${parsed.contentHash})`;
     const fills = toJournalFills(parsed.fills, {
-      source: `${body.filename.replace(/[^\w.\- ]/g, "_")} (${parsed.contentHash})`,
+      source,
       storeSymbols: ctx.config.symbols.map((s) => s.symbol),
       map: body.map ?? {},
     });
@@ -284,16 +428,57 @@ export function buildApp(ctx: CliContext): Hono {
       skipped: parsed.skipped,
       multipliers,
       taggedDays,
+      source,
     });
+  });
+  app.post("/api/journal/remove", async (c) => {
+    const { source } = journalRemoveSchema.parse(await c.req.json());
+    let result: ReturnType<typeof removeJournalSource>;
+    try {
+      result = removeJournalSource(ctx.dataDir, source);
+    } catch (err) {
+      return c.json({ error: publicMessage(err) }, 400);
+    }
+    await refreshTradeTagsFromJournal(ctx.store, ctx.config);
+    return c.json(result);
   });
 
   app.post("/api/bars/import", async (c) => {
     const body = barsImportSchema.parse(await c.req.json());
-    const result = await importBarFiles(
+    const imported = await importBarFiles(
       ctx,
       body.files.map((f) => ({ name: f.name, bytes: Buffer.from(f.base64, "base64") })),
     );
-    return c.json(result, result.files.length === 0 ? 400 : 200);
+    // A file saved outside the data directory (a symbol's own export
+    // folder) is named, not located: the browser has no use for the path.
+    const result = {
+      ...imported,
+      files: imported.files.map((f) =>
+        isAbsolute(f.savedAs) ? { ...f, savedAs: basename(f.savedAs) } : f,
+      ),
+      errors: imported.errors.map((e) => ({
+        name: e.name,
+        error: e.cause !== undefined ? publicMessage(e.cause) : e.error,
+      })),
+      symbols: imported.symbols.map(({ syncCause, syncError, ...s }) =>
+        syncError === undefined
+          ? s
+          : { ...s, syncError: syncCause !== undefined ? publicMessage(syncCause) : syncError },
+      ),
+    };
+    if (result.files.length === 0) {
+      // Nothing usable: the reasons travel as the error too, so a client that
+      // only reads `error` still says what was wrong with the file.
+      const first = result.errors[0];
+      return c.json(
+        {
+          ...result,
+          error: first ? `${first.name}: ${first.error}` : "no bars imported",
+        },
+        400,
+      );
+    }
+    return c.json(result);
   });
 
   // Static dashboard build, when present.
@@ -339,7 +524,7 @@ export function buildApp(ctx: CliContext): Hono {
 }
 
 export function startServer(ctx: CliContext, port: number, host: string): void {
-  const app = buildApp(ctx);
+  const app = buildApp(ctx, host);
   serve({ fetch: app.fetch, port, hostname: host }, (info) => {
     console.log(`edge-stats serving on http://${host}:${info.port}`);
     console.log(`  dashboard  http://${host}:${info.port}/`);

@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import { DateTime } from "luxon";
 import type { SessionWindow } from "../calendar/types";
 import { wilson } from "../stats/stats";
+import { extent } from "../util/values";
 import { assignTradeDate, type TradeFill } from "../trades";
 
 /** One fill as the journal stores it: normalized, timestamped, with a stable id. */
@@ -49,6 +50,8 @@ export interface JournalFill {
    * imported before this was recorded.
    */
   layout?: "fills" | "round-trips";
+  /** The statement's order id (account:ClOrdID), when it names one. */
+  orderId?: string;
 }
 
 export interface ContractSettings {
@@ -71,8 +74,15 @@ export interface JournalSettings {
 
 /**
  * Point values of the B3 index, dollar and bitcoin futures, in BRL per
- * point per contract. Used only when the journal settings name no
- * multiplier for the symbol; confirm against the B3 contract specs.
+ * point per contract, from the B3 contract specifications:
+ * - WIN (mini Ibovespa): R$ 0.20 per index point; IND (full): R$ 1.00.
+ * - WDO (mini dollar, US$ 10,000 quoted in R$ per US$ 1,000): R$ 10 per
+ *   point; DOL (US$ 50,000): R$ 50.
+ * - BIT (bitcoin, 0.01 BTC quoted in R$ per BTC): R$ 0.01 per point.
+ * Used only when the journal settings name no multiplier for the symbol.
+ * An operations report from Profit carries each trade's result, and
+ * importing one checks these against it (checkReportedMultipliers): a
+ * different value there is adopted and saved, so a changed spec shows up.
  */
 export const B3_CONTRACT_DEFAULTS: Record<string, ContractSettings> = {
   WIN: { multiplier: 0.2 },
@@ -187,6 +197,11 @@ export interface JournalTrip extends RoundTrip {
 }
 
 const CONTRACT_CODE = /^([A-Z]{3})[FGHJKMNQUVXZ]\d{2}$/;
+
+/** True for a dated B3 futures contract (WINZ26, WDOF27): root, month letter, year. */
+export function isContractCode(code: string): boolean {
+  return CONTRACT_CODE.test(code);
+}
 const CONTINUOUS_CODE = /^([A-Z]{3})(?:FUT|\$N?|N)$/;
 
 /**
@@ -223,7 +238,7 @@ export function toJournalFills(
   const storeSymbols = [...opts.storeSymbols];
   for (const f of fills) {
     if (f.executedAt === undefined) continue;
-    const key = [f.symbol, f.side, f.quantity, f.price, f.executedAt].join("|");
+    const key = [f.symbol, f.side, f.quantity, f.price, f.printedAt ?? f.executedAt].join("|");
     const n = seen.get(key) ?? 0;
     seen.set(key, n + 1);
     const id = createHash("sha256").update(`${key}|${n}`).digest("hex").slice(0, 16);
@@ -237,6 +252,7 @@ export function toJournalFills(
       fee: f.fee ?? 0,
       executedAt: f.executedAt,
       source: opts.source,
+      ...(f.orderId !== undefined ? { orderId: f.orderId } : {}),
     });
   }
   return out;
@@ -568,8 +584,8 @@ export function summarize(
     payoff: avgWin !== null && avgLoss !== null ? avgWin / Math.abs(avgLoss) : null,
     profitFactor: grossLoss < 0 ? grossProfit / Math.abs(grossLoss) : null,
     expectancy: n > 0 ? net / n : null,
-    best: nets.length > 0 ? Math.max(...nets) : null,
-    worst: nets.length > 0 ? Math.min(...nets) : null,
+    best: extent(nets)?.max ?? null,
+    worst: extent(nets)?.min ?? null,
     maxDrawdown: maxDd,
     maxConsecutiveWins: maxW,
     maxConsecutiveLosses: maxL,

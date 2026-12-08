@@ -9,7 +9,7 @@ import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import {
   Store,
@@ -22,7 +22,7 @@ import {
   type TripBarsResult,
   type SessionBarsResult,
 } from "@luxalgo/edge-stats";
-import { buildApp } from "../src/commands/serve";
+import { buildApp, publicMessage } from "../src/commands/serve";
 import type { CliContext } from "../src/context";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -30,6 +30,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
 let dataDir: string;
 let store: Store;
 let app: Hono;
+let appCtx: CliContext;
 
 beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "edge-stats-serve-"));
@@ -76,6 +77,7 @@ beforeAll(async () => {
     presets: loadPresets(join(dataDir, "presets")),
   };
   app = buildApp(ctx);
+  appCtx = ctx;
 }, 120_000);
 
 afterAll(async () => {
@@ -251,8 +253,9 @@ describe("trade journal API", () => {
 
     const bars = await getJson<TripBarsResult>(`/api/journal/trips/${trip.id}/bars`);
     expect(bars.status).toBe(200);
-    // 30 minutes before a fill at hh:mm:30 → the first whole bar is 29 minutes before the entry bar.
-    expect(bars.body.bars[0]!.ts).toBe(Number(entry.ts) - 29 * 60_000);
+    // 40 bars (40 minutes) before a fill at hh:mm:30, widened to whole bars → 40 bars before the entry bar.
+    expect(bars.body.bars[0]!.ts).toBe(Number(entry.ts) - 40 * 60_000);
+    expect(bars.body).toMatchObject({ tf: "1m", source: "stored", window: "trade" });
     expect(bars.body.bars.length).toBeGreaterThan(80);
 
     const noted = await send("PUT", `/api/journal/trips/${trip.id}/note`, {
@@ -299,9 +302,10 @@ describe("trade journal API", () => {
       body: JSON.stringify({ tags: ["x"] }),
     });
     expect(res.status).toBe(403);
+    // Through the Vite dev server: the page and the request share localhost:5173.
     const local = await send(
       "PUT",
-      "/api/journal/settings",
+      "http://localhost:5173/api/journal/settings",
       { tags: ["Seguiu o plano"] },
       {
         "content-type": "application/json",
@@ -309,5 +313,147 @@ describe("trade journal API", () => {
       },
     );
     expect(local.status).toBe(200);
+    // Another program on another localhost port is not this dashboard.
+    const otherPort = await send(
+      "PUT",
+      "http://localhost:3343/api/journal/settings",
+      { tags: ["x"] },
+      { "content-type": "application/json", origin: "http://localhost:8080" },
+    );
+    expect(otherPort.status).toBe(403);
+  });
+
+  it("guards every API write the same way, the bars import included", async () => {
+    const files = [{ name: "x.csv", base64: Buffer.from("x").toString("base64") }];
+    const asText = await send(
+      "POST",
+      "/api/bars/import",
+      { files },
+      {
+        "content-type": "text/plain",
+      },
+    );
+    expect(asText.status).toBe(415);
+    for (const origin of ["https://evil.example", "http://localhost.evil.example", "null"]) {
+      const foreign = await send(
+        "POST",
+        "/api/bars/import",
+        { files },
+        {
+          "content-type": "application/json",
+          origin,
+        },
+      );
+      expect(foreign.status).toBe(403);
+    }
+    const rebinding = await app.request("http://evil.example/api/bars/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ files }),
+    });
+    expect(rebinding.status).toBe(403);
+  });
+
+  it("answers reads only on a local host name and shares them only with a localhost page", async () => {
+    const rebinding = await app.request("http://evil.example/api/journal");
+    expect(rebinding.status).toBe(403);
+    for (const origin of ["http://localhost.evil.example", "http://127.0.0.1.nip.io"]) {
+      const res = await app.request("/api/journal", { headers: { origin } });
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    }
+    const local = await app.request("http://localhost:5173/api/journal", {
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(local.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    const otherPort = await app.request("http://localhost:3343/api/journal", {
+      headers: { origin: "http://localhost:8080" },
+    });
+    expect(otherPort.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it("undoes an import through the API", async () => {
+    const csv = [
+      "symbol,side,quantity,price,executed at",
+      "UNDO_X,buy,1,10,2024-02-01T15:00:00Z",
+      "UNDO_X,sell,1,11,2024-02-01T15:10:00Z",
+    ].join("\n");
+    const imported = await send("POST", "/api/journal/import", { csv, filename: "undo.csv" });
+    expect(imported.status).toBe(200);
+    const source = String(imported.body.source);
+    expect(source).toMatch(/^undo\.csv \(/);
+    const removed = await send("POST", "/api/journal/remove", { source });
+    expect(removed).toMatchObject({ status: 200, body: { removed: 2 } });
+    const again = await send("POST", "/api/journal/remove", { source });
+    expect(again.status).toBe(400);
+    expect(String(again.body.error)).toMatch(/no imported file/);
+  });
+
+  it("takes writes only from this computer, whatever the headers claim", async () => {
+    const lan = buildApp(appCtx, "0.0.0.0");
+    const write = (from: string, host: string) =>
+      lan.request(
+        `http://${host}/api/journal/settings`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tags: ["x"] }),
+        },
+        { incoming: { socket: { remoteAddress: from } } },
+      );
+    // Another machine claiming to be localhost, with no Origin.
+    expect((await write("192.168.0.20", "localhost:3343")).status).toBe(403);
+    expect((await write("::ffff:192.168.0.20", "localhost:3343")).status).toBe(403);
+    // This computer, over IPv4, IPv6 or IPv4-mapped IPv6.
+    expect((await write("127.0.0.1", "localhost:3343")).status).toBe(200);
+    expect((await write("::1", "localhost:3343")).status).toBe(200);
+    expect((await write("::ffff:127.0.0.1", "localhost:3343")).status).toBe(200);
+    // Bound to a LAN address, a LAN client needs no forged header: still refused.
+    const ip = buildApp(appCtx, "192.168.0.10");
+    const res = await ip.request(
+      "http://192.168.0.10:3343/api/journal/settings",
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tags: ["x"] }),
+      },
+      { incoming: { socket: { remoteAddress: "192.168.0.20" } } },
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it("on a wildcard bind answers reads on IP addresses only, and not on names", async () => {
+    const lan = buildApp(appCtx, "0.0.0.0");
+    expect((await lan.request("http://192.168.0.10:3343/api/health")).status).toBe(200);
+    expect((await lan.request("http://[fe80::1]:3343/api/health")).status).toBe(200);
+    // A DNS-rebinding page can only use a name.
+    expect((await lan.request("http://evil.example:3343/api/health")).status).toBe(403);
+    const write = await lan.request("http://192.168.0.10:3343/api/journal/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tags: ["x"] }),
+    });
+    expect(write.status).toBe(403);
+    // The flag, not the config file, decides: the default app stays local.
+    expect((await app.request("http://192.168.0.10:3343/api/health")).status).toBe(403);
+  });
+
+  it("keeps file-system errors, and their paths, out of the browser", () => {
+    const err = Object.assign(new Error("ENOENT: no such file, open '/home/someone/x'"), {
+      code: "ENOENT",
+    });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(publicMessage(err)).not.toMatch(/home/);
+    expect(spy).toHaveBeenCalledWith(err);
+    spy.mockRestore();
+    expect(publicMessage(new Error("no header found"))).toBe("no header found");
+  });
+
+  it("refuses a request body over the limit before reading it", async () => {
+    const res = await app.request("/api/journal/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "content-length": String(5_000_000) },
+      body: JSON.stringify({ tags: ["x".repeat(5_000_000)] }),
+    });
+    expect(res.status).toBe(413);
   });
 });

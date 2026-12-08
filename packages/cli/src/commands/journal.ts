@@ -12,9 +12,12 @@ import {
   checkReportedMultipliers,
   decodeStatement,
   importJournalFills,
+  journalSources,
   loadJournal,
+  NO_SETUP,
   parseFillsCsv,
   refreshTradeTagsFromJournal,
+  removeJournalSource,
   saveJournalSettings,
   saveTripNote,
   setupOf,
@@ -66,7 +69,7 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
   const tagged = await refreshTradeTagsFromJournal(ctx.store, ctx.config);
 
   console.log(
-    `${pc.bold("journal import")}  ${result.added} new fill(s), ${result.duplicates} already in the journal · ${result.total} total`,
+    `${pc.bold("journal import")}  ${result.added} new fill(s), ${result.duplicates} already in the journal${result.updated > 0 ? `, ${result.updated} order(s) updated (they were partly filled)` : ""} · ${result.total} total`,
   );
   console.log(
     pc.dim(
@@ -88,16 +91,29 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
   }
   const problems = parsed.skipped.filter((s) => s.reason !== "order not executed");
   for (const r of result.replaced) {
+    const notes = [
+      r.notesMoved > 0 ? `${r.notesMoved} note(s) moved along` : "",
+      r.notesLost > 0
+        ? `${r.notesLost} note(s) found no matching trade and need redoing (kept in notes.json)`
+        : "",
+    ].filter((x) => x !== "");
     console.log(
-      pc.yellow(
-        `  ${r.symbol} ${r.date}: replaced ${r.removed} fill(s) from a less precise export with ${r.added} from this file${r.notesLost > 0 ? ` (${r.notesLost} note(s) were on the replaced trades)` : ""}`,
+      (r.notesLost > 0 ? pc.yellow : pc.dim)(
+        `  ${r.symbol} ${r.date}: ${r.removed} fill(s) imported before (less precise, or a trade caught still open) gave way to ${r.added > 0 ? `${r.added} from this file covering the same trades` : "this file's trades"}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
       ),
     );
   }
   for (const k of result.kept) {
     console.log(
+      pc.dim(
+        `  ${k.symbol} ${k.date}: the journal already has these trades from a more precise or more complete export; left out ${k.skipped} fill(s) of this file`,
+      ),
+    );
+  }
+  for (const c of result.conflicts) {
+    console.log(
       pc.yellow(
-        `  ${k.symbol} ${k.date}: already in the journal from a more precise export; left out ${k.skipped} fill(s) of this file`,
+        `  ${c.symbol} ${c.date}: ${c.trades} trade(s) of this file overlap in time a trade from another kind of export without matching it (side, quantity, prices or times differ); both kept: check the day is not counted twice (\`edgestats journal remove\` undoes an import)`,
       ),
     );
   }
@@ -144,6 +160,34 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
 }
 
 /** Signed money, padded to `width` before colouring so columns line up with or without colour. */
+/** The files the journal's fills came from, newest first. */
+export function runJournalSources(ctx: CliContext): void {
+  const list = journalSources(ctx.dataDir);
+  if (list.length === 0) {
+    console.log(pc.dim("no fills imported yet"));
+    return;
+  }
+  for (const s of list) {
+    console.log(
+      `${s.source}  ${pc.dim(`${s.fills} fill(s) · ${s.symbols.join(", ")} · ${s.from.slice(0, 10)} → ${s.to.slice(0, 10)}`)}`,
+    );
+  }
+}
+
+/** Undo an import: remove the fills one file brought. */
+export async function runJournalRemove(ctx: CliContext, which: string): Promise<void> {
+  const r = removeJournalSource(ctx.dataDir, which);
+  await refreshTradeTagsFromJournal(ctx.store, ctx.config);
+  console.log(
+    `${pc.bold("journal remove")}  ${r.removed} fill(s) of ${r.source} removed · ${r.total} left`,
+  );
+  console.log(
+    pc.dim(
+      "  fills this file had replaced are not restored: import the other file again to get its trades back",
+    ),
+  );
+}
+
 function money(x: number | null, width = 0): string {
   if (x === null) return "—".padStart(width);
   const s = x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -184,7 +228,7 @@ export async function runJournalList(
   );
   for (const t of trips) {
     console.log(
-      `${t.id.slice(0, 8).padEnd(10)}${t.tradeDate.padEnd(12)}${t.symbol.padEnd(6)}${(t.direction === "long" ? "long" : "short").padEnd(7)}${String(t.quantity).padStart(4)}  ${localTime(t.entryAt, tz).padStart(6)}–${localTime(t.exitAt, tz).padEnd(6)}${num(t.avgEntry).padStart(11)}${num(t.avgExit).padStart(11)}${num(t.points, 1).padStart(8)}${money(t.netPnl, 12)}  ${setupOf(t) === "(sem setup)" ? pc.dim("—") : setupOf(t)}${noteMarker(t)}`,
+      `${t.id.slice(0, 8).padEnd(10)}${t.tradeDate.padEnd(12)}${t.symbol.padEnd(6)}${(t.direction === "long" ? "long" : "short").padEnd(7)}${String(t.quantity).padStart(4)}  ${localTime(t.entryAt, tz).padStart(6)}–${localTime(t.exitAt, tz).padEnd(6)}${num(t.avgEntry).padStart(11)}${num(t.avgExit).padStart(11)}${num(t.points, 1).padStart(8)}${money(t.netPnl, 12)}  ${setupOf(t) === NO_SETUP ? pc.dim("—") : setupOf(t)}${noteMarker(t)}`,
     );
   }
   if (view.trips.length > trips.length) {

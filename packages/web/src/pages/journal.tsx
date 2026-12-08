@@ -7,7 +7,7 @@
 
   The journal is written in Portuguese: it is the trader's own notebook.
 */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Star, Upload, X } from "lucide-react";
 import type {
   JournalGroupBy,
@@ -17,9 +17,10 @@ import type {
   JournalSettings,
   JournalSummary,
   JournalTrip,
+  TripBarsResult,
   TripNote,
 } from "../lib/api";
-import { api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 import { useAsync } from "../lib/hooks";
 import { cn } from "../lib/utils";
 import { Estimate, EstimateInline } from "../components/estimate";
@@ -27,9 +28,11 @@ import {
   DailyBars,
   EquityChart,
   TradeChart,
+  dateFormat,
   fmtMoney,
   fmtPrice,
   moneyTone,
+  tfLabel,
 } from "../components/journal-charts";
 import {
   Badge,
@@ -56,7 +59,223 @@ const GROUPS: { id: JournalGroupBy; label: string }[] = [
   { id: "tag", label: "Tag" },
 ];
 
+/** Same string as NO_SETUP in core (journal/trips.ts); the web build takes only types from core. */
 const NO_SETUP = "(sem setup)";
+
+/*
+  Upload limits, as the server enforces them (cli/src/commands/serve.ts):
+  20 bar files of up to 20 MB each, and one request of at most 120 MB.
+  Files travel as base64 (4 bytes for every 3) inside JSON, so 120 MB of
+  request holds about 90 MB of files; 85 leaves room for the JSON around
+  them. A statement travels as text, at most 20 million characters.
+*/
+const BARS_FILE_MAX_MB = 20;
+const BARS_MAX_FILES = 20;
+const BARS_TOTAL_MAX_MB = 85;
+const STATEMENT_MAX_MB = 20;
+
+/** Trades the table shows at first; more on request. */
+const TABLE_PAGE = 200;
+
+/*
+  The server answers in English (the rest of the dashboard and the CLI are
+  English); the journal is Portuguese, so the messages a trader can run
+  into are translated here. Anything not listed shows as sent.
+*/
+const FIELD_PT: [RegExp, string][] = [
+  [/^notes$/, "as observações passam do limite de 10 000 caracteres"],
+  [/^tags(\.\d+)?$/, "são no máximo 30 tags, de até 60 caracteres cada"],
+  [/^setup$/, "o setup tem no máximo 80 caracteres"],
+  [/^stopPoints$/, "o stop precisa ser um número maior que zero"],
+  [/^rating$/, "a nota vai de 1 a 5"],
+  [/^contracts\.([^.]+)\.multiplier$/, "o valor do ponto de $1 precisa ser maior que zero"],
+  [/^contracts\.([^.]+)\.feePerContract$/, "o custo por contrato de $1 não pode ser negativo"],
+  [/^csv$/, `o extrato passa de ${STATEMENT_MAX_MB} MB; exporte um período menor`],
+  [/^files$/, `são no máximo ${BARS_MAX_FILES} arquivos por vez`],
+  [/^files\.\d+\.base64$/, `cada arquivo de candles tem no máximo ${BARS_FILE_MAX_MB} MB`],
+];
+
+const MESSAGE_PT: [RegExp, string | ((...m: string[]) => string)][] = [
+  [
+    /request too large \(over (\d+) MB\)/,
+    (_, mb) => `envio grande demais (acima de ${mb} MB); mande menos arquivos ou um período menor`,
+  ],
+  [
+    /invalid request body: ([^:]+): .*/,
+    (_, path = "") => {
+      for (const [re, pt] of FIELD_PT) if (re.test(path)) return path.replace(re, pt);
+      return `dado inválido no campo ${path}`;
+    },
+  ],
+  [/invalid request body.*/, "dados inválidos no pedido"],
+  [
+    /this is a Profit chart export \(bars\).*/,
+    "este arquivo é uma exportação de gráfico do Profit (candles), não um extrato: use o botão Importar barras (Profit)",
+  ],
+  [
+    /no header found.*/,
+    "não encontrei o cabeçalho: um arquivo de execuções precisa das colunas ativo, lado, quantidade e preço (ex.: Ativo; C/V; Qtd; Preço; Data/Hora); um de operações, de ativo, abertura, fechamento, quantidade e preços de compra e venda",
+  ],
+  [
+    /'(.*)' is not an asset code Profit exports.*\(line (\d+)\)/,
+    (_, code, line) =>
+      `'${code}' não é um código de ativo do Profit (letras e números, como WINZ26, WIN$N ou PETR4), linha ${line}`,
+  ],
+  [
+    /one Profit export holds one asset: found (\S+) and (\S+) \(line (\d+)\)/,
+    (_, a, b, line) =>
+      `cada exportação do Profit tem um ativo só: achei ${a} e ${b} (linha ${line})`,
+  ],
+  [
+    /this export has no time column \(daily bars\).*/,
+    "esta exportação não tem horário (candles diários): exporte o gráfico em 1, 5, 15 ou 60 minutos",
+  ],
+  [
+    /this export has (\d+) bar\(s\) and no two within 4 hours.*/,
+    (_, n) =>
+      `esta exportação tem ${n} candle(s) e nenhum par próximo, então o tamanho do candle não pode ser lido: exporte um trecho maior do gráfico intradiário`,
+  ],
+  [
+    /the source of (\S+) returned no bars.*/,
+    (_, sym) =>
+      `nenhum candle de ${sym} foi lido (a pasta das exportações mudou ou está vazia?); os candles que já estavam guardados foram mantidos. Para esvaziar o símbolo de propósito, rode edgestats bars drop ${sym}`,
+  ],
+  [
+    /not a Profit chart export.*/,
+    "não parece uma exportação de gráfico do Profit: as linhas deveriam ser como WINZ26;01/12/2026;18:24:00;175120,00;…",
+  ],
+  [
+    /(\d+) bar\(s\) have no contracts column.*/,
+    (_, n) =>
+      `${n} candle(s) sem a coluna de contratos (a 9ª): o volume conta como 0, o que pesa quando dois contratos disputam o dia da rolagem`,
+  ],
+  [
+    /(\S+) is already configured on the '(.*)' adapter.*/,
+    (_, sym, adapter) =>
+      `${sym} já está configurado com outra fonte de dados (${adapter}); o arquivo foi guardado, mas não foi usado`,
+  ],
+  [/no bars imported/, "nenhum candle importado"],
+  [
+    /unexpected error on the server.*/,
+    "erro inesperado no servidor; os detalhes estão no terminal onde o edgestats serve está rodando",
+  ],
+  [/request failed with HTTP (\d+)/, (_, code) => `o servidor respondeu com erro HTTP ${code}`],
+  [
+    /no trade with this id/,
+    "este trade não existe mais (o diário foi reimportado?); recarregue a página",
+  ],
+  [/unknown time zone '(.*)'/, (_, tz) => `fuso horário desconhecido: '${tz}'`],
+  [
+    /the API only answers on a local host name|API writes are only accepted from the dashboard served here.*/,
+    "o diário só aceita pedidos do próprio painel, aberto em localhost",
+  ],
+  [
+    /API writes are only accepted from this computer.*/,
+    "importar e editar só funciona no computador onde o edgestats serve roda: abra o painel em http://localhost",
+  ],
+  [
+    /the server could not read or write a file.*/,
+    "o servidor não conseguiu ler ou gravar um arquivo; os detalhes estão no terminal onde o edgestats serve está rodando",
+  ],
+  [
+    /no imported file '(.*)' in the journal.*/,
+    (_, name) => `o arquivo '${name}' não está mais no diário (a importação já foi desfeita?)`,
+  ],
+  [/API writes take application\/json/, "pedido em formato inesperado; recarregue a página"],
+  [
+    /Failed to fetch|NetworkError|Load failed/,
+    "sem conexão com o servidor: o edgestats serve está rodando?",
+  ],
+];
+
+/** A server or browser message in Portuguese, when it is one the journal knows. */
+export function ptMessage(message: string): string {
+  for (const [re, pt] of MESSAGE_PT) {
+    if (re.test(message)) {
+      return typeof pt === "string"
+        ? message.replace(re, pt)
+        : message.replace(re, (...m: unknown[]) => pt(...(m.map(String) as string[])));
+    }
+  }
+  return message;
+}
+
+function JErrorNote({ error, compact }: { error: Error; compact?: boolean }) {
+  return <ErrorNote error={error} compact={compact ?? false} translate={ptMessage} />;
+}
+
+/**
+ * A decimal number typed the Brazilian way or the other: 87,5 and 87.5
+ * both read as 87.5. A dot before groups of exactly three digits (1.000,
+ * 10.000) is refused rather than guessed: a Brazilian means a thousand,
+ * the other way one. Null when the text is not a number.
+ */
+function parseDecimal(text: string): number | null {
+  const t = text.trim();
+  if (!/^(\d+([.,]\d*)?|[.,]\d+)$/.test(t)) return null;
+  if (/^\d{1,3}(\.\d{3})+$/.test(t)) return null;
+  const n = Number(t.replace(",", "."));
+  return Number.isFinite(n) ? n : null;
+}
+
+function showDecimal(n: number | undefined): string {
+  return n === undefined ? "" : String(n).replace(".", ",");
+}
+
+/**
+ * A number field that takes a decimal comma (type="number" refuses one in
+ * most browsers and reads it as empty). The text stays as typed; the value
+ * goes out when it is valid: `undefined` for empty, `null` for invalid.
+ */
+function DecimalInput({
+  value,
+  onChange,
+  valid,
+  invalidText,
+  className,
+  ...rest
+}: {
+  value: number | undefined;
+  onChange: (n: number | undefined | null) => void;
+  /** The rule a number must meet (e.g. > 0). */
+  valid: (n: number) => boolean;
+  invalidText: string;
+  className?: string;
+  placeholder?: string;
+  "aria-label"?: string;
+}) {
+  const [text, setText] = useState(showDecimal(value));
+  // What this field last sent (invalid text sends nothing usable, read as
+  // undefined): a value that differs came from outside (another trade, a
+  // reload) and replaces the text; the field's own echo never does.
+  const sent = useRef<number | undefined>(value);
+  useEffect(() => {
+    if (value !== sent.current) {
+      sent.current = value;
+      setText(showDecimal(value));
+    }
+  }, [value]);
+  const n = text.trim() === "" ? undefined : parseDecimal(text);
+  const bad = n === null || (n !== undefined && !valid(n));
+  return (
+    <input
+      {...rest}
+      inputMode="decimal"
+      className={cn(inputClass, bad && "border-destructive/60", className)}
+      aria-invalid={bad}
+      title={bad ? invalidText : undefined}
+      value={text}
+      onChange={(e) => {
+        const next = e.target.value;
+        setText(next);
+        const v = next.trim() === "" ? undefined : parseDecimal(next);
+        const out = v === null || (v !== undefined && !valid(v)) ? null : v;
+        sent.current = out ?? undefined;
+        onChange(out);
+      }}
+    />
+  );
+}
 
 /** The importer's skip reasons (fixed strings in core), for the Portuguese page. */
 const SKIP_REASONS_PT: Record<string, string> = {
@@ -71,9 +290,16 @@ const SKIP_REASONS_PT: Record<string, string> = {
   "entry or exit price missing (position still open?)": "sem preço de entrada ou saída",
 };
 
+const numberFormats = new Map<number, Intl.NumberFormat>();
+
 function fmtNumber(x: number | null, digits = 2): string {
   if (x === null) return "—";
-  return x.toLocaleString("pt-BR", { maximumFractionDigits: digits });
+  let f = numberFormats.get(digits);
+  if (!f) {
+    f = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: digits });
+    numberFormats.set(digits, f);
+  }
+  return f.format(x);
 }
 
 function fmtDuration(min: number | null): string {
@@ -85,12 +311,9 @@ function fmtDuration(min: number | null): string {
 
 function clock(iso: string | null, tz: string): string {
   if (iso === null) return "aberto";
-  return new Intl.DateTimeFormat("pt-BR", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: tz,
-  }).format(new Date(iso));
+  return dateFormat("pt-BR", tz, { hour: "2-digit", minute: "2-digit", hour12: false }).format(
+    new Date(iso),
+  );
 }
 
 function fmtDate(iso: string): string {
@@ -100,14 +323,26 @@ function fmtDate(iso: string): string {
 
 /* ---------------------------------------------------------------- import */
 
-function ImportButton({ onDone }: { onDone: (r: JournalImportResult) => void }) {
+function ImportButton({
+  onStart,
+  onDone,
+}: {
+  onStart: () => void;
+  onDone: (r: JournalImportResult) => void;
+}) {
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const pick = async (file: File) => {
     setBusy(true);
     setError(null);
+    onStart();
     try {
+      if (file.size > STATEMENT_MAX_MB * 1_000_000) {
+        throw new Error(
+          `o extrato tem ${Math.ceil(file.size / 1_000_000)} MB; o limite é ${STATEMENT_MAX_MB} MB: exporte um período menor`,
+        );
+      }
       // Statements from Brazilian platforms are often Windows-1252, not UTF-8.
       const buf = await file.arrayBuffer();
       let text: string;
@@ -140,16 +375,9 @@ function ImportButton({ onDone }: { onDone: (r: JournalImportResult) => void }) 
         <Upload className="size-3.5" aria-hidden="true" />
         {busy ? "importando…" : "Importar extrato (CSV)"}
       </Button>
-      {error ? <ErrorNote error={error} compact /> : null}
+      {error ? <JErrorNote error={error} compact /> : null}
     </div>
   );
-}
-
-/** 1m → "1 min", 5m → "5 min", 1h → "1 h". */
-function tfLabel(tf: string): string {
-  const m = /^(\d+)(m|h|d)$/.exec(tf);
-  if (!m) return tf;
-  return `${m[1]} ${m[2] === "m" ? "min" : m[2] === "h" ? "h" : "dia"}`;
 }
 
 function toBase64(buf: ArrayBuffer): string {
@@ -161,20 +389,56 @@ function toBase64(buf: ArrayBuffer): string {
   return btoa(bin);
 }
 
-function BarsImportButton({ onDone }: { onDone: (r: BarsImportResult) => void }) {
+/** Every file refused: the server sends the full report with the error. */
+function barsReportOf(e: unknown): BarsImportResult | null {
+  if (!(e instanceof ApiError) || e.status !== 400) return null;
+  const body = e.body as Partial<BarsImportResult> | null;
+  return body && Array.isArray(body.errors) && Array.isArray(body.files)
+    ? (body as BarsImportResult)
+    : null;
+}
+
+function BarsImportButton({
+  onStart,
+  onDone,
+}: {
+  onStart: () => void;
+  onDone: (r: BarsImportResult) => void;
+}) {
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const pick = async (list: FileList) => {
     setBusy(true);
     setError(null);
+    onStart();
     try {
+      const all = [...list];
+      if (all.length > BARS_MAX_FILES) {
+        throw new Error(
+          `${all.length} arquivos: o limite é ${BARS_MAX_FILES} por vez; importe em partes`,
+        );
+      }
+      const big = all.find((f) => f.size > BARS_FILE_MAX_MB * 1_000_000);
+      if (big) {
+        throw new Error(
+          `${big.name} tem ${Math.ceil(big.size / 1_000_000)} MB; o limite é ${BARS_FILE_MAX_MB} MB por arquivo: exporte um período menor`,
+        );
+      }
+      const total = all.reduce((sum, f) => sum + f.size, 0);
+      if (total > BARS_TOTAL_MAX_MB * 1_000_000) {
+        throw new Error(
+          `os arquivos somam ${Math.ceil(total / 1_000_000)} MB; o limite é ${BARS_TOTAL_MAX_MB} MB por vez: importe em partes`,
+        );
+      }
       const files = await Promise.all(
-        [...list].map(async (f) => ({ name: f.name, base64: toBase64(await f.arrayBuffer()) })),
+        all.map(async (f) => ({ name: f.name, base64: toBase64(await f.arrayBuffer()) })),
       );
       onDone(await api.barsImport(files));
     } catch (e) {
-      setError(e instanceof Error ? e : new Error(String(e)));
+      const report = barsReportOf(e);
+      if (report) onDone(report);
+      else setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
       setBusy(false);
       if (input.current) input.current.value = "";
@@ -195,12 +459,12 @@ function BarsImportButton({ onDone }: { onDone: (r: BarsImportResult) => void })
       <Button
         disabled={busy}
         onClick={() => input.current?.click()}
-        title="Arquivos do Profit: gráfico de 1 ou 5 minutos → Exportar dados, um arquivo por contrato"
+        title="Arquivos do Profit: gráfico de 1, 5, 15 ou 60 minutos → Exportar dados, um arquivo por contrato"
       >
         <Upload className="size-3.5" aria-hidden="true" />
         {busy ? "importando barras…" : "Importar barras (Profit)"}
       </Button>
-      {error ? <ErrorNote error={error} compact /> : null}
+      {error ? <JErrorNote error={error} compact /> : null}
     </div>
   );
 }
@@ -218,20 +482,37 @@ function BarsImportReport({ result, onClose }: { result: BarsImportResult; onClo
                 · {f.bars.toLocaleString("pt-BR")} barras de {f.tfMinutes} min ·{" "}
                 {fmtDate(f.from ?? "")} a {fmtDate(f.to ?? "")}
                 {f.added ? "" : " · já importado antes"}
+                {f.superseded > 0
+                  ? ` · substitui ${f.superseded} exportação(ões) anterior(es) do mesmo período`
+                  : ""}
               </span>
+              {(f.warnings ?? []).map((w) => (
+                <div key={w} className="text-xs text-warning">
+                  {ptMessage(w)}
+                </div>
+              ))}
             </div>
           ))}
+          {result.files.length === 0 ? (
+            <div className="font-medium text-destructive">Nenhum arquivo foi importado.</div>
+          ) : null}
           {result.errors.map((e) => (
             <div key={e.name} className="text-xs text-warning">
-              {e.name}: não parece um arquivo exportado do gráfico do Profit ({e.error})
+              {e.name}: {ptMessage(e.error)}
             </div>
           ))}
           {result.symbols
             .filter((s) => s.conflict)
             .map((s) => (
               <div key={s.symbol} className="text-xs text-warning">
-                {s.symbol} já está configurado com outra fonte de dados; o arquivo foi guardado, mas
-                não foi usado.
+                {ptMessage(s.conflict ?? "")}
+              </div>
+            ))}
+          {result.symbols
+            .filter((s) => s.syncError !== undefined)
+            .map((s) => (
+              <div key={`e-${s.symbol}`} className="text-xs text-warning">
+                {s.symbol}: {ptMessage(s.syncError ?? "")}
               </div>
             ))}
           {result.symbols
@@ -275,7 +556,65 @@ function BarsImportReport({ result, onClose }: { result: BarsImportResult; onClo
   );
 }
 
-function ImportReport({ result, onClose }: { result: JournalImportResult; onClose: () => void }) {
+/**
+ * Undo an import: the fills this file brought go. What it had replaced does
+ * not come back (the other file has to be imported again), which the
+ * confirmation says.
+ */
+function UndoImport({ source, onUndone }: { source: string; onUndone: () => void }) {
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  const [error, setError] = useState<Error | null>(null);
+  const [removed, setRemoved] = useState(0);
+  if (state === "done") {
+    return (
+      <div className="mt-3 text-xs text-muted-foreground">
+        Importação desfeita: {removed} execução(ões) deste arquivo removidas. Se ele tinha
+        substituído trades de outro arquivo, importe aquele arquivo de novo.
+      </div>
+    );
+  }
+  return (
+    <div className="mt-3">
+      <Button
+        disabled={state === "busy"}
+        onClick={() => {
+          if (
+            !window.confirm(
+              "Remover do diário as execuções que este arquivo trouxe? O que ele substituiu não volta: importe o outro arquivo de novo depois.",
+            )
+          )
+            return;
+          setState("busy");
+          setError(null);
+          api
+            .journalRemove(source)
+            .then((r) => {
+              setRemoved(r.removed);
+              setState("done");
+              onUndone();
+            })
+            .catch((err: unknown) => {
+              setError(err instanceof Error ? err : new Error(String(err)));
+              setState("idle");
+            });
+        }}
+      >
+        {state === "busy" ? "Desfazendo…" : "Desfazer esta importação"}
+      </Button>
+      {error ? <JErrorNote error={error} compact /> : null}
+    </div>
+  );
+}
+
+function ImportReport({
+  result,
+  onClose,
+  onUndone,
+}: {
+  result: JournalImportResult;
+  onClose: () => void;
+  onUndone: () => void;
+}) {
   return (
     <Panel className="mt-6 p-4">
       <div className="flex items-start justify-between gap-4">
@@ -283,9 +622,19 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
           <span className="font-medium">{result.added} execuções novas importadas</span>
           <span className="text-muted-foreground">
             {" "}
-            · {result.duplicates} já estavam no diário · {result.total} no total ·{" "}
+            · {result.duplicates} já estavam no diário
+            {result.updated > 0
+              ? ` · ${result.updated} ordem(ns) atualizada(s) (estavam parcialmente executadas)`
+              : ""}{" "}
+            · {result.total} no total ·{" "}
             {result.layout === "fills" ? "uma linha por execução" : "uma linha por operação"}
           </span>
+          {result.added + result.duplicates + result.updated === 0 && result.kept.length === 0 ? (
+            <div className="mt-2 text-xs text-warning">
+              Nenhuma execução foi lida deste arquivo. Confira se é o extrato certo e as linhas
+              ignoradas abaixo.
+            </div>
+          ) : null}
           <div className="stat mt-1.5 font-mono text-[11px] text-faint">
             colunas lidas:{" "}
             {Object.entries(result.columns)
@@ -312,20 +661,38 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
             </div>
           ) : null}
           {result.replaced.map((r) => (
-            <div key={`r-${r.symbol}-${r.date}`} className="mt-2 text-xs text-warning">
-              {r.symbol} em {fmtDate(r.date)}: substituí {r.removed} execuções de um arquivo menos
-              preciso (relatório de operações) pelas {r.added} deste arquivo
+            <div
+              key={`r-${r.symbol}-${r.date}`}
+              className={cn(
+                "mt-2 text-xs",
+                r.notesLost > 0 ? "text-warning" : "text-muted-foreground",
+              )}
+            >
+              {r.symbol} em {fmtDate(r.date)}: {r.removed} execuções importadas antes (de um arquivo
+              menos detalhado, ou de um trade que ainda estava aberto na exportação) deram lugar
+              {r.added > 0
+                ? ` às ${r.added} deste arquivo, que cobrem os mesmos trades`
+                : " aos trades deste arquivo"}
+              {r.notesMoved > 0 ? `; ${r.notesMoved} anotação(ões) foram junto` : ""}
               {r.notesLost > 0
-                ? `; ${r.notesLost} anotação(ões) estavam nos trades substituídos e precisam ser refeitas`
+                ? `; ${r.notesLost} anotação(ões) não acharam o trade correspondente e precisam ser refeitas`
                 : ""}
               .
             </div>
           ))}
           {result.kept.map((k) => (
             <div key={`k-${k.symbol}-${k.date}`} className="mt-2 text-xs text-muted-foreground">
-              {k.symbol} em {fmtDate(k.date)}: já está no diário vindo de um arquivo mais preciso
-              (lista de ordens); deixei de fora as {k.skipped} execuções deste arquivo para não
-              contar em dobro.
+              {k.symbol} em {fmtDate(k.date)}: esses trades já estão no diário, vindos de um arquivo
+              mais detalhado ou mais completo; deixei de fora as {k.skipped} execuções deste arquivo
+              para não contar em dobro.
+            </div>
+          ))}
+          {(result.conflicts ?? []).map((c) => (
+            <div key={`c-${c.symbol}-${c.date}`} className="mt-2 text-xs text-warning">
+              {c.symbol} em {fmtDate(c.date)}: {c.trades} trade(s) deste arquivo se sobrepõem no
+              tempo a trades de outro tipo de exportação, mas não batem (lado, quantidade, preço ou
+              horário diferentes). Mantive os dois: confira se o dia não está contando um trade em
+              dobro e, se estiver, desfaça esta importação.
             </div>
           ))}
           {result.skipped.some((s) => s.reason === "order not executed") ? (
@@ -347,6 +714,9 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
                 ? "; …"
                 : ""}
             </div>
+          ) : null}
+          {result.added + result.updated > 0 && result.source ? (
+            <UndoImport source={result.source} onUndone={onUndone} />
           ) : null}
         </div>
         <button
@@ -450,6 +820,11 @@ function SummaryGrid({ s }: { s: JournalSummary }) {
 
 /* ------------------------------------------------------------- trade note */
 
+/** The server's caps on a note (core/src/journal/journal.ts tripNoteSchema). */
+const NOTES_MAX = 10_000;
+const TAG_MAX = 60;
+const TAGS_MAX = 30;
+
 function TagChips({
   options,
   value,
@@ -492,13 +867,15 @@ function TagChips({
         onSubmit={(e) => {
           e.preventDefault();
           const t = custom.trim();
-          if (t !== "" && !value.includes(t)) onChange([...value, t]);
+          if (t !== "" && !value.includes(t) && value.length < TAGS_MAX) onChange([...value, t]);
           setCustom("");
         }}
       >
         <input
           className={cn(inputClass, "max-w-56")}
-          placeholder="nova tag…"
+          placeholder={value.length >= TAGS_MAX ? `limite de ${TAGS_MAX} tags` : "nova tag…"}
+          disabled={value.length >= TAGS_MAX}
+          maxLength={TAG_MAX}
           value={custom}
           onChange={(e) => setCustom(e.target.value)}
         />
@@ -553,10 +930,12 @@ function TripEditor({
   const [note, setNote] = useState<TripNote>(trip.note ?? {});
   const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
   const [error, setError] = useState<Error | null>(null);
+  const [stopInvalid, setStopInvalid] = useState(false);
   useEffect(() => {
     setNote(trip.note ?? {});
     setState("idle");
     setError(null);
+    setStopInvalid(false);
   }, [trip.id]);
   const update = (patch: Partial<TripNote>) => {
     setNote((n) => ({ ...n, ...patch }));
@@ -594,13 +973,14 @@ function TripEditor({
           </datalist>
         </Labeled>
         <Labeled label="Stop planejado (pontos)">
-          <TextInput
-            type="number"
-            value={note.stopPoints === undefined ? "" : String(note.stopPoints)}
-            placeholder="ex.: 100"
-            onChange={(v) => {
-              const n = Number(v);
-              update({ stopPoints: v === "" || !(n > 0) ? undefined : n });
+          <DecimalInput
+            value={note.stopPoints}
+            placeholder="ex.: 100 ou 87,5"
+            valid={(n) => n > 0}
+            invalidText="o stop é um número maior que zero, sem ponto de milhar (10000, não 10.000) e com vírgula nos decimais"
+            onChange={(n) => {
+              setStopInvalid(n === null);
+              update({ stopPoints: n ?? undefined });
             }}
           />
         </Labeled>
@@ -624,17 +1004,173 @@ function TripEditor({
         <textarea
           className={cn(inputClass, "h-28 py-2 leading-relaxed")}
           value={note.notes ?? ""}
+          maxLength={NOTES_MAX}
           placeholder="Por que entrou, o que viu no gráfico, como se sentiu, o que faria diferente…"
           onChange={(e) => update({ notes: e.target.value })}
         />
+        {(note.notes?.length ?? 0) > NOTES_MAX * 0.9 ? (
+          <div className="mt-1 text-[11px] text-faint">
+            {(note.notes?.length ?? 0).toLocaleString("pt-BR")} de{" "}
+            {NOTES_MAX.toLocaleString("pt-BR")} caracteres
+          </div>
+        ) : null}
       </Labeled>
-      <div className="flex items-center gap-3">
-        <Button variant="primary" disabled={state === "saving"} onClick={() => void save()}>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
+          variant="primary"
+          disabled={state === "saving" || stopInvalid}
+          onClick={() => void save()}
+        >
           {state === "saving" ? "salvando…" : "Salvar anotação"}
         </Button>
         {state === "saved" ? <span className="text-xs text-success">✓ salvo</span> : null}
-        {error ? <ErrorNote error={error} compact /> : null}
+        {stopInvalid ? (
+          <span className="text-xs text-warning">
+            corrija o stop: um número maior que zero, sem ponto de milhar (ex.: 100, 87,5 ou 10000)
+          </span>
+        ) : null}
+        {error ? <JErrorNote error={error} compact /> : null}
       </div>
+    </div>
+  );
+}
+
+type ChartWindow = "trade" | "day" | "week";
+
+const TF_PREF = "edgestats.journal.chartTf";
+const WINDOW_PREF = "edgestats.journal.chartWindow";
+
+/** Per-viewer chart preferences; storage can be missing or blocked. */
+function readPref(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writePref(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // preference only
+  }
+}
+
+const WINDOW_LABELS: Record<ChartWindow, string> = {
+  trade: "Trade",
+  day: "Dia",
+  week: "Semana",
+};
+
+/**
+ * Bar size and window for the trade chart. A size imported as such is
+ * plain; one built from finer candles says so; one with no candles for
+ * this trade is disabled with the reason. `[` and `]` step through the
+ * sizes that have candles.
+ */
+function ChartToolbar({
+  data,
+  tf,
+  chartWindow,
+  onTf,
+  onWindow,
+}: {
+  data: TripBarsResult | null;
+  tf: string | null;
+  chartWindow: ChartWindow;
+  onTf: (tf: string) => void;
+  onWindow: (w: ChartWindow) => void;
+}) {
+  const options = data?.timeframes ?? [];
+  const usable = options.filter((o) => o.source !== "none").map((o) => o.tf);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "[" && e.key !== "]") return;
+      const target = e.target as HTMLElement | null;
+      if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+      if (target?.isContentEditable) return;
+      if (usable.length === 0) return;
+      const at = tf ? usable.indexOf(tf) : -1;
+      const next = e.key === "]" ? Math.min(at + 1, usable.length - 1) : Math.max(at - 1, 0);
+      const pick = usable[at === -1 ? 0 : next];
+      if (pick && pick !== tf) {
+        e.preventDefault();
+        onTf(pick);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [usable.join(","), tf, onTf]);
+  if (options.length === 0) return null;
+  const segment = (active: boolean, disabled = false) =>
+    cn(
+      "rounded-md px-2.5 py-1 font-mono text-[11px] transition-colors",
+      active
+        ? "bg-foreground text-background"
+        : disabled
+          ? "cursor-not-allowed text-faint opacity-50"
+          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+    );
+  return (
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <div
+        className="inline-flex rounded-lg border border-border p-0.5"
+        role="radiogroup"
+        aria-label="tempo gráfico"
+      >
+        {options.map((o) => (
+          <button
+            key={o.tf}
+            type="button"
+            role="radio"
+            aria-checked={o.tf === tf}
+            disabled={o.source === "none"}
+            onClick={() => onTf(o.tf)}
+            className={segment(o.tf === tf, o.source === "none")}
+            title={
+              o.source === "stored"
+                ? `candles de ${tfLabel(o.tf)} importados`
+                : o.source === "aggregated"
+                  ? `montado a partir dos candles de ${tfLabel(o.from ?? "")}`
+                  : `sem candles de ${tfLabel(o.tf)} (nem menores) cobrindo este trade: exporte do Profit`
+            }
+          >
+            {tfLabel(o.tf).replace(" ", "")}
+            {o.source === "aggregated" ? "*" : ""}
+          </button>
+        ))}
+      </div>
+      <div
+        className="inline-flex rounded-lg border border-border p-0.5"
+        role="radiogroup"
+        aria-label="janela do gráfico"
+      >
+        {(Object.keys(WINDOW_LABELS) as ChartWindow[]).map((w) => (
+          <button
+            key={w}
+            type="button"
+            role="radio"
+            aria-checked={w === chartWindow}
+            onClick={() => onWindow(w)}
+            className={segment(w === chartWindow)}
+            title={
+              w === "trade"
+                ? "o trade com 40 candles de cada lado"
+                : w === "day"
+                  ? "o pregão inteiro do trade"
+                  : "o trade e os 6 dias anteriores"
+            }
+          >
+            {WINDOW_LABELS[w]}
+          </button>
+        ))}
+      </div>
+      {options.some((o) => o.source === "aggregated") ? (
+        <div className="w-full text-[11px] text-faint">
+          * montado a partir de candles menores importados
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -644,16 +1180,53 @@ function TripDetail({
   settings,
   onClose,
   onSaved,
+  scrollIntoView,
 }: {
   trip: JournalTrip;
   settings: JournalSettings;
   onClose: () => void;
   onSaved: () => void;
+  /** Scroll the detail into view when it opens. */
+  scrollIntoView: boolean;
 }) {
-  const bars = useAsync((signal) => api.journalTripBars(trip.id, signal), [trip.id]);
+  const [tf, setTf] = useState<string | null>(() => readPref(TF_PREF));
+  const [chartWindow, setChartWindow] = useState<ChartWindow>(
+    () => (readPref(WINDOW_PREF) as ChartWindow | null) ?? "trade",
+  );
+  const bars = useAsync(
+    (signal) =>
+      api.journalTripBars(trip.id, { ...(tf ? { tf } : {}), window: chartWindow }, signal),
+    [trip.id, tf, chartWindow],
+  );
   const tz = settings.timeZone;
+  const panel = useRef<HTMLDivElement>(null);
+  // Bring the chart into view when asked (see JournalPage) and its top is
+  // not in the upper 60% of the screen (above it, or so low that little of
+  // the chart shows); otherwise leave the page where it is.
+  useEffect(() => {
+    const el = panel.current;
+    if (!el || !scrollIntoView) return;
+    const top = el.getBoundingClientRect().top;
+    if (top < 0 || top > window.innerHeight * 0.6) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, []);
+  // The size the toolbar marks and steps from: the one asked for while it
+  // loads or when it has candles, else the one the server fell back to.
+  const askedUsable =
+    tf !== null &&
+    (bars.data === null || bars.data.timeframes.some((o) => o.tf === tf && o.source !== "none"));
+  const activeTf = askedUsable ? tf : (bars.data?.tf ?? tf);
+  const pickTf = (next: string) => {
+    setTf(next);
+    writePref(TF_PREF, next);
+  };
+  const pickWindow = (next: ChartWindow) => {
+    setChartWindow(next);
+    writePref(WINDOW_PREF, next);
+  };
   return (
-    <Panel className="mt-4">
+    <Panel className="mt-4 scroll-mt-4" ref={panel}>
       <PanelHeader
         right={
           <button
@@ -694,21 +1267,54 @@ function TripDetail({
               : ""}
           </div>
           <div className="mt-4">
-            {bars.loading ? <Skeleton className="h-64 w-full" /> : null}
-            {bars.error ? <ErrorNote error={bars.error} compact /> : null}
+            <ChartToolbar
+              data={bars.data}
+              tf={activeTf}
+              chartWindow={chartWindow}
+              onTf={pickTf}
+              onWindow={pickWindow}
+            />
+            {bars.loading && bars.data === null ? <Skeleton className="h-64 w-full" /> : null}
+            {bars.error ? <JErrorNote error={bars.error} compact /> : null}
             {bars.data && bars.data.bars.length > 0 ? (
-              <>
-                <TradeChart bars={bars.data.bars} trip={trip} tz={tz} tf={bars.data.tf} />
-                <div className="stat mt-1 font-mono text-[11px] text-faint">
-                  candles de {tfLabel(bars.data.tf)}
+              <div className={cn(bars.loading && "opacity-60 transition-opacity")}>
+                <TradeChart
+                  bars={bars.data.bars}
+                  trip={trip}
+                  tz={tz}
+                  tf={bars.data.tf}
+                  levels={{ stopPoints: trip.note?.stopPoints ?? null }}
+                />
+                <div className="stat mt-1 flex flex-wrap gap-x-3 font-mono text-[11px] text-faint">
+                  <span>
+                    {bars.data.bars.length.toLocaleString("pt-BR")} candles de{" "}
+                    {tfLabel(bars.data.tf)}
+                    {bars.data.aggregatedFrom.length > 0
+                      ? ` (${bars.data.source === "mixed" ? "parte " : ""}montados a partir de ${bars.data.aggregatedFrom.map(tfLabel).join(" e ")})`
+                      : ""}
+                  </span>
+                  {bars.data.requestedTf ? (
+                    <span className="text-warning">
+                      sem candles de {tfLabel(bars.data.requestedTf)} para este trade; mostrando{" "}
+                      {tfLabel(bars.data.tf)}
+                    </span>
+                  ) : null}
+                  {bars.data.truncated ? (
+                    <span className="text-warning">
+                      janela grande demais: mostrando os{" "}
+                      {bars.data.bars.length.toLocaleString("pt-BR")} candles que terminam logo
+                      depois do trade; use um tempo gráfico maior para ver a janela inteira
+                    </span>
+                  ) : null}
+                  <span>passe o mouse para ver cada candle · [ e ] trocam o tempo gráfico</span>
                 </div>
-              </>
+              </div>
             ) : null}
-            {bars.data?.note ? (
+            {bars.data && bars.data.bars.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
-                Sem gráfico: não há barras de {trip.rawSymbols.join("/")} em{" "}
-                {fmtDate(trip.tradeDate)}. No Profit, exporte o gráfico de 1 ou 5 minutos desse
-                contrato cobrindo esse dia e use <b>Importar barras (Profit)</b>.
+                Sem gráfico: não há candles de {trip.rawSymbols.join("/")} em{" "}
+                {fmtDate(trip.tradeDate)}. No Profit, exporte o gráfico desse contrato (1, 5, 15 ou
+                60 minutos) cobrindo esse dia e use <b>Importar barras (Profit)</b>.
               </div>
             ) : null}
           </div>
@@ -760,13 +1366,26 @@ function SettingsPanel({
   const [tagsText, setTagsText] = useState(settings.tags.join(", "));
   const [error, setError] = useState<Error | null>(null);
   const [saved, setSaved] = useState(false);
+  const [invalid, setInvalid] = useState<Set<string>>(new Set());
   const rows = [...new Set([...symbols, ...Object.keys(settings.contracts)])].sort();
-  const setContract = (sym: string, key: "multiplier" | "feePerContract", raw: string) => {
-    const n = Number(raw);
-    const c = { ...(draft.contracts[sym] ?? {}) };
-    if (raw === "" || !Number.isFinite(n)) delete c[key];
-    else c[key] = n;
-    setDraft({ ...draft, contracts: { ...draft.contracts, [sym]: c } });
+  const setContract = (
+    sym: string,
+    key: "multiplier" | "feePerContract",
+    n: number | undefined | null,
+  ) => {
+    setInvalid((prev) => {
+      const next = new Set(prev);
+      if (n === null) next.add(`${sym}.${key}`);
+      else next.delete(`${sym}.${key}`);
+      return next;
+    });
+    if (n === null) return;
+    setDraft((d) => {
+      const c = { ...(d.contracts[sym] ?? {}) };
+      if (n === undefined) delete c[key];
+      else c[key] = n;
+      return { ...d, contracts: { ...d.contracts, [sym]: c } };
+    });
     setSaved(false);
   };
   const split = (s: string) =>
@@ -810,25 +1429,25 @@ function SettingsPanel({
             <tr key={sym}>
               <td className="py-1 pr-3 font-mono text-xs">{sym}</td>
               <td className="py-1 pr-3">
-                <input
+                <DecimalInput
                   aria-label={`multiplicador ${sym}`}
-                  className={cn(inputClass, "w-28 font-mono text-xs")}
-                  type="number"
-                  step="any"
+                  className="w-28 font-mono text-xs"
                   placeholder="padrão"
-                  value={draft.contracts[sym]?.multiplier ?? ""}
-                  onChange={(e) => setContract(sym, "multiplier", e.target.value)}
+                  value={draft.contracts[sym]?.multiplier}
+                  valid={(n) => n > 0}
+                  invalidText="o valor do ponto é um número maior que zero (ex.: 0,20)"
+                  onChange={(n) => setContract(sym, "multiplier", n)}
                 />
               </td>
               <td className="py-1 pr-3">
-                <input
+                <DecimalInput
                   aria-label={`custo ${sym}`}
-                  className={cn(inputClass, "w-28 font-mono text-xs")}
-                  type="number"
-                  step="any"
+                  className="w-28 font-mono text-xs"
                   placeholder="0"
-                  value={draft.contracts[sym]?.feePerContract ?? ""}
-                  onChange={(e) => setContract(sym, "feePerContract", e.target.value)}
+                  value={draft.contracts[sym]?.feePerContract}
+                  valid={(n) => n >= 0}
+                  invalidText="o custo é um número, zero ou mais (ex.: 0,25)"
+                  onChange={(n) => setContract(sym, "feePerContract", n)}
                 />
               </td>
             </tr>
@@ -851,18 +1470,77 @@ function SettingsPanel({
           />
         </Labeled>
       </div>
-      <div className="mt-4 flex items-center gap-3">
-        <Button variant="primary" onClick={() => void save()}>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <Button variant="primary" disabled={invalid.size > 0} onClick={() => void save()}>
           Salvar configuração
         </Button>
         {saved ? <span className="text-xs text-success">✓ salvo</span> : null}
-        {error ? <ErrorNote error={error} compact /> : null}
+        {invalid.size > 0 ? (
+          <span className="text-xs text-warning">
+            corrija os campos marcados: valor do ponto maior que zero, custo zero ou mais (use
+            vírgula ou ponto nos decimais)
+          </span>
+        ) : null}
+        {error ? <JErrorNote error={error} compact /> : null}
       </div>
     </Panel>
   );
 }
 
 /* ------------------------------------------------------------------- page */
+
+/** One row of the trade table; memoized so a click re-renders two rows, not thousands. */
+const TripRow = memo(function TripRow({
+  t,
+  selected,
+  tz,
+  onSelect,
+}: {
+  t: JournalTrip;
+  selected: boolean;
+  tz: string;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <tr
+      onClick={() => onSelect(t.id)}
+      className={cn(
+        "cursor-pointer border-t border-white/[0.05] hover:bg-white/[0.03]",
+        selected && "bg-white/[0.05]",
+      )}
+    >
+      <td className="stat py-2 pr-3 font-mono text-xs">{fmtDate(t.tradeDate)}</td>
+      <td className="stat py-2 pr-3 font-mono text-xs">
+        {clock(t.entryAt, tz)}–{clock(t.exitAt, tz)}
+      </td>
+      <td className="py-2 pr-3 font-mono text-xs">{t.symbol}</td>
+      <td className="py-2 pr-3">
+        <Badge tone={t.direction === "long" ? "green" : "red"}>
+          {t.direction === "long" ? "compra" : "venda"}
+        </Badge>
+      </td>
+      <td className="stat py-2 pr-3 font-mono text-xs">{t.quantity}</td>
+      <td className="stat py-2 pr-3 font-mono text-xs">{fmtPrice(t.avgEntry)}</td>
+      <td className="stat py-2 pr-3 font-mono text-xs">{fmtPrice(t.avgExit)}</td>
+      <td className={cn("stat py-2 pr-3 font-mono text-xs", moneyTone(t.points))}>
+        {fmtNumber(t.points, 1)}
+      </td>
+      <td className={cn("stat py-2 pr-3 font-mono text-xs", moneyTone(t.netPnl))}>
+        {t.status === "open" ? <Badge tone="warn">aberto</Badge> : fmtMoney(t.netPnl, true)}
+      </td>
+      <td className="stat py-2 pr-3 font-mono text-xs text-muted-foreground">
+        {t.mae === null ? "—" : `${fmtNumber(t.mae, 0)} / ${fmtNumber(t.mfe, 0)}`}
+      </td>
+      <td className="py-2 pr-3 text-xs">
+        {t.note?.setup ?? <span className="text-faint">—</span>}
+        {t.note?.tags && t.note.tags.length > 0 ? (
+          <span className="ml-1.5 text-faint">· {t.note.tags.join(", ")}</span>
+        ) : null}
+        {t.note?.notes ? <span className="ml-1.5 text-faint">✎</span> : null}
+      </td>
+    </tr>
+  );
+});
 
 export function JournalPage() {
   const [query, setQuery] = useState<JournalQuery>({ by: "setup" });
@@ -876,6 +1554,20 @@ export function JournalPage() {
   const set = (patch: Partial<JournalQuery>) => setQuery((q) => ({ ...q, ...patch }));
   const tz = data?.settings.timeZone ?? "America/Sao_Paulo";
   const trips = useMemo(() => [...(data?.trips ?? [])].reverse(), [data]);
+  const [shown, setShown] = useState(TABLE_PAGE);
+  const queryKey = JSON.stringify(query);
+  useEffect(() => setShown(TABLE_PAGE), [queryKey]);
+  // Opening a trade scrolls to its chart below Tailwind's lg breakpoint
+  // (1024px: the detail stacks screens away from the row) and whenever no
+  // trade was open (the first one, or after closing one); going through
+  // trades one after another on a wide screen keeps the table where it is.
+  const scrollToDetail = useRef(true);
+  const onSelect = useCallback((id: string) => {
+    setSelected((s) => {
+      scrollToDetail.current = s === null || window.matchMedia("(max-width: 1023px)").matches;
+      return s === id ? null : id;
+    });
+  }, []);
 
   return (
     <div>
@@ -892,12 +1584,14 @@ export function JournalPage() {
             {showSettings ? "Fechar configuração" : "Configurar"}
           </Button>
           <BarsImportButton
+            onStart={() => setBarsImported(null)}
             onDone={(r) => {
               setBarsImported(r);
               view.reload();
             }}
           />
           <ImportButton
+            onStart={() => setImported(null)}
             onDone={(r) => {
               setImported(r);
               view.reload();
@@ -906,7 +1600,9 @@ export function JournalPage() {
         </div>
       </div>
 
-      {imported ? <ImportReport result={imported} onClose={() => setImported(null)} /> : null}
+      {imported ? (
+        <ImportReport result={imported} onClose={() => setImported(null)} onUndone={view.reload} />
+      ) : null}
       {barsImported ? (
         <BarsImportReport result={barsImported} onClose={() => setBarsImported(null)} />
       ) : null}
@@ -916,7 +1612,7 @@ export function JournalPage() {
 
       {view.error ? (
         <div className="mt-8">
-          <ErrorNote error={view.error} />
+          <JErrorNote error={view.error} />
         </div>
       ) : null}
 
@@ -1115,6 +1811,8 @@ export function JournalPage() {
 
           {trip ? (
             <TripDetail
+              key={trip.id}
+              scrollIntoView={scrollToDetail.current}
               trip={trip}
               settings={data.settings}
               onClose={() => setSelected(null)}
@@ -1144,52 +1842,29 @@ export function JournalPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {trips.map((t) => (
-                    <tr
+                  {trips.slice(0, shown).map((t) => (
+                    <TripRow
                       key={t.id}
-                      onClick={() => setSelected(t.id === selected ? null : t.id)}
-                      className={cn(
-                        "cursor-pointer border-t border-white/[0.05] hover:bg-white/[0.03]",
-                        t.id === selected && "bg-white/[0.05]",
-                      )}
-                    >
-                      <td className="stat py-2 pr-3 font-mono text-xs">{fmtDate(t.tradeDate)}</td>
-                      <td className="stat py-2 pr-3 font-mono text-xs">
-                        {clock(t.entryAt, tz)}–{clock(t.exitAt, tz)}
-                      </td>
-                      <td className="py-2 pr-3 font-mono text-xs">{t.symbol}</td>
-                      <td className="py-2 pr-3">
-                        <Badge tone={t.direction === "long" ? "green" : "red"}>
-                          {t.direction === "long" ? "compra" : "venda"}
-                        </Badge>
-                      </td>
-                      <td className="stat py-2 pr-3 font-mono text-xs">{t.quantity}</td>
-                      <td className="stat py-2 pr-3 font-mono text-xs">{fmtPrice(t.avgEntry)}</td>
-                      <td className="stat py-2 pr-3 font-mono text-xs">{fmtPrice(t.avgExit)}</td>
-                      <td className={cn("stat py-2 pr-3 font-mono text-xs", moneyTone(t.points))}>
-                        {fmtNumber(t.points, 1)}
-                      </td>
-                      <td className={cn("stat py-2 pr-3 font-mono text-xs", moneyTone(t.netPnl))}>
-                        {t.status === "open" ? (
-                          <Badge tone="warn">aberto</Badge>
-                        ) : (
-                          fmtMoney(t.netPnl, true)
-                        )}
-                      </td>
-                      <td className="stat py-2 pr-3 font-mono text-xs text-muted-foreground">
-                        {t.mae === null ? "—" : `${fmtNumber(t.mae, 0)} / ${fmtNumber(t.mfe, 0)}`}
-                      </td>
-                      <td className="py-2 pr-3 text-xs">
-                        {t.note?.setup ?? <span className="text-faint">—</span>}
-                        {t.note?.tags && t.note.tags.length > 0 ? (
-                          <span className="ml-1.5 text-faint">· {t.note.tags.join(", ")}</span>
-                        ) : null}
-                        {t.note?.notes ? <span className="ml-1.5 text-faint">✎</span> : null}
-                      </td>
-                    </tr>
+                      t={t}
+                      selected={t.id === selected}
+                      tz={tz}
+                      onSelect={onSelect}
+                    />
                   ))}
                 </tbody>
               </table>
+              {trips.length > shown ? (
+                <div className="mt-3 flex items-center gap-3 text-xs text-muted-foreground">
+                  <span>
+                    mostrando os {shown.toLocaleString("pt-BR")} mais recentes de{" "}
+                    {trips.length.toLocaleString("pt-BR")}
+                  </span>
+                  <Button onClick={() => setShown((n) => n + TABLE_PAGE)}>
+                    mostrar mais {Math.min(TABLE_PAGE, trips.length - shown)}
+                  </Button>
+                  <Button onClick={() => setShown(trips.length)}>mostrar todos</Button>
+                </div>
+              ) : null}
             </div>
           </Panel>
           <p className="mt-4 text-xs text-faint">

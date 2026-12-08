@@ -94,11 +94,14 @@ export class ApiError extends Error {
   readonly hint: string | null;
   readonly position: number | null;
   readonly length: number | null;
+  /** The whole response body: some routes send a partial result along with the error. */
+  readonly body: unknown;
 
   constructor(status: number, body: ApiErrorBody) {
     super(body.error);
     this.name = "ApiError";
     this.status = status;
+    this.body = body;
     this.hint = body.hint ?? null;
     this.position = typeof body.position === "number" ? body.position : null;
     this.length = typeof body.length === "number" ? body.length : null;
@@ -163,6 +166,8 @@ export interface JournalQuery {
 export interface JournalImportResult {
   added: number;
   duplicates: number;
+  /** Orders already in the journal that this file lists further along (a partial fill completed). */
+  updated: number;
   total: number;
   symbols: string[];
   layout: "fills" | "round-trips";
@@ -170,8 +175,19 @@ export interface JournalImportResult {
   skipped: { line: number; reason: string }[];
   multipliers: MultiplierCheck[];
   taggedDays: number | null;
-  replaced: { symbol: string; date: string; removed: number; added: number; notesLost: number }[];
+  replaced: {
+    symbol: string;
+    date: string;
+    removed: number;
+    added: number;
+    notesMoved: number;
+    notesLost: number;
+  }[];
   kept: { symbol: string; date: string; skipped: number }[];
+  /** Overlapping trades from another kind of export that do not match: both kept. */
+  conflicts: { symbol: string; date: string; trades: number }[];
+  /** The file as the journal records it; `journalRemove` undoes the import. */
+  source: string;
 }
 
 export interface BarsImportResult {
@@ -184,12 +200,17 @@ export interface BarsImportResult {
     from: string | null;
     to: string | null;
     added: boolean;
+    /** Earlier exports of the same contract and size that this one covers (removed). */
+    superseded: number;
+    warnings: string[];
   }[];
   errors: { name: string; error: string }[];
   symbols: {
     symbol: string;
     configured: boolean;
     conflict: string | null;
+    /** Syncing this symbol failed; its stored bars were kept. */
+    syncError?: string;
     timeframes: { tf: string; bars: number; from: string | null; to: string | null }[];
   }[];
   coverage: { symbol: string; trades: number; withBars: number; missingDays: string[] }[];
@@ -217,8 +238,20 @@ export const api = {
     const qs = params.toString();
     return get<JournalView>(`/api/journal${qs ? `?${qs}` : ""}`, signal);
   },
-  journalTripBars: (id: string, signal?: AbortSignal) =>
-    get<TripBarsResult>(`/api/journal/trips/${encodeURIComponent(id)}/bars`, signal),
+  journalTripBars: (
+    id: string,
+    opts: { tf?: string; window?: "trade" | "day" | "week" } = {},
+    signal?: AbortSignal,
+  ) => {
+    const q = new URLSearchParams();
+    if (opts.tf) q.set("tf", opts.tf);
+    if (opts.window) q.set("window", opts.window);
+    const qs = q.toString();
+    return get<TripBarsResult>(
+      `/api/journal/trips/${encodeURIComponent(id)}/bars${qs ? `?${qs}` : ""}`,
+      signal,
+    );
+  },
   saveTripNote: (id: string, note: TripNote) =>
     put<{ note: TripNote | null }>(`/api/journal/trips/${encodeURIComponent(id)}/note`, note),
   saveJournalSettings: (patch: Partial<JournalSettings>) =>
@@ -229,6 +262,9 @@ export const api = {
     decimal?: "," | ".";
     monthFirst?: boolean;
   }) => post<JournalImportResult>("/api/journal/import", body),
+  /** Undo an import: remove the fills one file brought. */
+  journalRemove: (source: string) =>
+    post<{ source: string; removed: number; total: number }>("/api/journal/remove", { source }),
   /** Profit chart exports (bytes as base64): saved, configured and synced. */
   barsImport: (files: { name: string; base64: string }[]) =>
     post<BarsImportResult>("/api/bars/import", { files }),

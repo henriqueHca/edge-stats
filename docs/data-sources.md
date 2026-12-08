@@ -255,8 +255,9 @@ when they differ.
 ## profit — B3 bars from your Profit charts
 
 There is no free B3 intraday feed, but Profit (Nelogica) exports what its
-charts show: open a 1-minute chart of the contract, then the platform's
-data export ("Exportar dados"), one file per contract. The file has no
+charts show: open an intraday chart of the contract (1, 5, 15 or 60
+minutes), then the platform's data export ("Exportar dados"), one file per
+contract. The file has no
 header, newest bar first:
 
 ```
@@ -270,24 +271,57 @@ financial volume; contracts). The easy path does the config for you:
 edgestats bars import WINZ26_F_0_1min_….csv WDOF27_F_0_1min_….csv BITZ26_F_0_1min_….csv
 ```
 
-(or **Importar barras (Profit)** on the Journal page). Each export is
-checked and kept in `<dataDir>/imports/profit/`; its root (`WIN` for
-`WINZ26`) becomes a symbol like
+(or **Importar barras (Profit)** on the Journal page, up to 20 files of
+20 MB, about 85 MB per upload). Each export is checked (one asset per file, an asset code
+of letters and digits like `WINZ26`, `WIN$N` or `PETR4`) and kept in
+`<dataDir>/imports/profit/`, or in the symbol's `adapterOptions.path` when
+it has one; its root (`WIN` for `WINZ26`) becomes a symbol like
 
 ```json
 { "symbol": "WIN", "adapter": "profit", "assetClass": "future", "exchange": "B3", "tf": "1m" }
 ```
 
-and syncs. Every sync rebuilds the symbol from the whole folder, so
-overlapping or repeated exports are fine: where two files hold the same
+and syncs. The symbol's `tf` is the finest size imported for it, and moves
+to a finer one when one arrives. The bar size of a file is read from its
+bars: the smallest gap between bars that recurs (at least twice, in at
+least 2% of the gaps; in a file with fewer than 20 gaps, the smallest gap),
+so a thin market with missing minutes still reads as 1 minute. A file with
+a single bar is refused: its size cannot be read.
+
+Every sync rebuilds the symbol from the whole folder, so overlapping or
+repeated exports are fine: where two files hold the same
 bar, the one that reaches further wins (a bar exported while it was still
 forming takes its final values from the later file). With several
 contracts of one root, each trading day comes from the contract that
 traded the most that day, and every bar keeps its contract, so the journal
 measures each trade only against bars of the contract it was executed in.
-Any intraday size imports: 1-minute and 5-minute exports of the same
-contract live side by side as separate series (`tf=1m`, `tf=5m`), and the
-journal draws and measures each trade on the finest size that covers it.
+Each contract is also stored as its own series, `WIN~WINZ26` (the `~` is
+why a configured symbol cannot contain one), so in a roll week a trade in
+the contract that traded less still has its bars. These series are part
+of the store: a whole-table bars export (`edgestats export --table bars`
+without `--symbol`) includes their rows next to the root's, and the store
+fingerprint counts them. Queries, presets and session features read only
+the root.
+
+The rebuild is staged: the new bars are written aside and swapped in at the
+end, so a sync that fails half way leaves the symbol's previous bars in
+place. A folder that now yields no bars at all (moved, renamed, an
+unplugged drive) is an error, not an empty symbol: the stored bars stay,
+the other symbols still sync, and the message says so. To empty a symbol
+on purpose, run `edgestats bars drop <symbol>`. An export is removed from
+the folder when another export of the same contract and size holds every
+one of its bars and more (whichever was imported first); the import
+reports it as replaced. Two exports with the same bars (a re-export with
+final values) both stay, and the one that reaches further wins bar by
+bar. A file whose ninth
+column (contracts) is missing imports with a warning: its volume reads as
+0, which matters when two contracts compete for a roll day.
+
+Any intraday size imports: 1-, 5-, 15- and 60-minute exports of the same
+contract live side by side as separate series (`tf=1m`, `tf=5m`, …). The
+journal measures MAE/MFE on the finest size that covers each trade, and
+its chart draws whichever size you pick, building a missing size from
+finer bars.
 Profit Pro charts hold about 50,000 bars: roughly three months of WIN in
 1 minute, over a year in 5 minutes. A 5-minute export is the cheap way to
 cover older trades; MAE/MFE measured on it are a looser bound. Queries and

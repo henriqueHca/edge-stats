@@ -3,7 +3,15 @@
   Pro, "Exportar dados"; prices only), the parser, the roll by daily volume,
   and the sync that rebuilds a symbol from its export folder.
 */
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +23,7 @@ import {
   parseProfitBars,
   profitRoot,
   saveProfitExport,
+  SyncFailedError,
   syncSymbols,
   type ParsedProfitBars,
 } from "../src/index";
@@ -44,6 +53,7 @@ describe("parseProfitBars", () => {
       low: 180745,
       close: 180880,
       volume: 61974,
+      day: "2026-12-01",
     });
   });
 
@@ -181,5 +191,170 @@ describe("profit adapter", () => {
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("bar size of an export", () => {
+  const lines = (minutes: number[], day = "26/11/2026") =>
+    minutes
+      .map((m) => {
+        const hh = String(9 + Math.floor(m / 60)).padStart(2, "0");
+        const mm = String(m % 60).padStart(2, "0");
+        return `BITZ26;${day};${hh}:${mm}:00;1,00;1,00;1,00;1,00;0;1`;
+      })
+      .join("\n");
+
+  it("reads a thin 1-minute export as 1 minute, though 2-minute gaps outnumber 1-minute ones", () => {
+    // 60 gaps of 2 minutes, 40 of 1 minute
+    const minutes: number[] = [];
+    let m = 0;
+    for (let i = 0; i < 100; i += 1) {
+      minutes.push(m);
+      m += i % 5 < 3 ? 2 : 1;
+    }
+    expect(parseProfitBars(lines(minutes)).tfMinutes).toBe(1);
+  });
+
+  it("reads a 5-minute export with missing bars as 5 minutes", () => {
+    const minutes = Array.from({ length: 60 }, (_, i) => i * 5).filter((m) => m % 15 !== 10);
+    expect(parseProfitBars(lines(minutes)).tfMinutes).toBe(5);
+  });
+
+  it("refuses asset codes Profit does not write", () => {
+    for (const code of ["../../..", "A/B", "AB,CD", "WIN Z26"]) {
+      expect(() => parseProfitBars(`${code};01/12/2026;10:00:00;1,00;1,00;1,00;1,00;0;1`)).toThrow(
+        /not an asset code/,
+      );
+    }
+    expect(
+      parseProfitBars(
+        "WIN$N;01/12/2026;10:01:00;1,00;1,00;1,00;1,00;0;1\nWIN$N;01/12/2026;10:00:00;1,00;1,00;1,00;1,00;0;1",
+      ).root,
+    ).toBe("WIN");
+  });
+
+  it("warns when the contracts column is missing", () => {
+    const p = parseProfitBars(
+      "WINZ26;01/12/2026;10:01:00;1,00;1,00;1,00;1,00\nWINZ26;01/12/2026;10:00:00;1,00;1,00;1,00;1,00",
+    );
+    expect(p.warnings).toHaveLength(1);
+  });
+
+  it("refuses an export whose bar size cannot be read (a single bar)", () => {
+    expect(() => parseProfitBars("WINZ26;01/12/2026;09:00:00;1,00;1,00;1,00;1,00;0;1")).toThrow(
+      /bar size cannot be read/,
+    );
+  });
+});
+
+describe("the import folder and the store", () => {
+  it("drops earlier exports a newer one covers, and never leaves a symbol without bars", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "edge-stats-profit-folder-"));
+    try {
+      mkdirSync(join(dataDir, "calendar"), { recursive: true });
+      copyFileSync(
+        join(repoRoot, "data", "holidays", "b3.json"),
+        join(dataDir, "calendar", "b3.json"),
+      );
+      const text = readFileSync(fixture, "latin1");
+      // the first ten bars, exported earlier
+      const early = text.trim().split("\n").slice(-10).join("\n");
+      expect(saveProfitExport(dataDir, "early.csv", Buffer.from(early, "latin1")).superseded).toBe(
+        0,
+      );
+      const full = saveProfitExport(dataDir, "full.csv", readFileSync(fixture));
+      expect(full.superseded).toBe(1);
+      expect(readdirSync(join(dataDir, "imports", "profit"))).toHaveLength(1);
+      // the shorter export arriving after the fuller one (an old file found in
+      // Downloads, or a batch in alphabetical order) removes nothing: same
+      // dates, but it does not hold the fuller one's bars
+      expect(
+        saveProfitExport(dataDir, "early-again.csv", Buffer.from(early, "latin1")).superseded,
+      ).toBe(0);
+      expect(readdirSync(join(dataDir, "imports", "profit"))).toHaveLength(2);
+
+      const config = configSchema.parse({
+        dataDir,
+        symbols: [
+          { symbol: "WIN", adapter: "profit", assetClass: "future", exchange: "B3", tf: "1m" },
+        ],
+      });
+      const store = await Store.open(dataDir);
+      try {
+        await syncSymbols(store, config);
+        expect(store.barTimeframes("WIN")).toEqual(["1m"]);
+        expect(store.barTimeframes("WIN~WINZ26")).toEqual(["1m"]);
+        // a sync that fails (a bad option) leaves the stored bars as they were
+        const broken = configSchema.parse({
+          dataDir,
+          symbols: [
+            {
+              symbol: "WIN",
+              adapter: "profit",
+              assetClass: "future",
+              exchange: "B3",
+              tf: "1m",
+              adapterOptions: { path: 5 },
+            },
+          ],
+        });
+        await expect(syncSymbols(store, broken)).rejects.toThrow();
+        const n = await store.one("SELECT count(*) AS n FROM bars WHERE symbol = 'WIN'");
+        expect(Number(n?.n)).toBe(37);
+        // a folder that moved (a typo, an unplugged drive) reads as no bars:
+        // the stored ones stay
+        const moved = configSchema.parse({
+          dataDir,
+          symbols: [
+            {
+              symbol: "WIN",
+              adapter: "profit",
+              assetClass: "future",
+              exchange: "B3",
+              tf: "1m",
+              adapterOptions: { path: "no-such-folder" },
+            },
+            {
+              symbol: "DEMO_AFTER",
+              adapter: "synthetic",
+              assetClass: "future",
+              tf: "1m",
+              adapterOptions: { profile: "future", seed: 7, from: "2024-01-02", to: "2024-01-03" },
+            },
+          ],
+        });
+        const failed = await syncSymbols(store, moved, { untilMs: Date.UTC(2024, 0, 4) }).catch(
+          (e: unknown) => e,
+        );
+        expect(failed).toBeInstanceOf(SyncFailedError);
+        expect(String((failed as Error).message)).toMatch(
+          /^WIN: the source of WIN returned no bars/,
+        );
+        // the symbol after the failed one still synced
+        const after = await store.one("SELECT count(*) AS n FROM bars WHERE symbol = 'DEMO_AFTER'");
+        expect(Number(after?.n)).toBeGreaterThan(0);
+        const still = await store.one("SELECT count(*) AS n FROM bars WHERE symbol = 'WIN'");
+        expect(Number(still?.n)).toBe(37);
+        expect(store.barTimeframes("WIN~WINZ26")).toEqual(["1m"]);
+        // a symbol name never reaches outside bars/
+        await expect(store.dropSymbolBars("../..")).rejects.toThrow(/not a valid symbol/);
+        expect(() => store.barTimeframes("a/../../b")).toThrow(/not a valid symbol/);
+      } finally {
+        await store.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("holds config symbols to names that are plain folder names", () => {
+    for (const symbol of ["../../..", "A/B", "AB,CD", "W~X", ""]) {
+      expect(() =>
+        configSchema.parse({ symbols: [{ symbol, adapter: "profit", assetClass: "future" }] }),
+      ).toThrow();
+    }
+    expect(() =>
+      configSchema.parse({ symbols: [{ symbol: "XEQT.TO", adapter: "x", assetClass: "equity" }] }),
+    ).not.toThrow();
   });
 });

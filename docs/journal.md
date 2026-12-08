@@ -15,8 +15,9 @@ edgestats journal config --fee WIN=0.25        # cost per contract per side not 
 edgestats serve                                # the Journal page: import, chart, annotate
 ```
 
-Everything lives in `<dataDir>/journal/` as plain JSON (`fills.json`,
-`notes.json`, `settings.json`). Back it up with the rest of your store.
+Everything lives in `<dataDir>/journal/` as plain JSON (`fills.json`, one
+fill per line; `notes.json`; `settings.json`). Back it up with the rest of
+your store.
 
 ## Importing
 
@@ -37,8 +38,9 @@ the comma (`128.450`, `5.432,5`); override with `--decimal`. Dates are
 `dd/mm/yyyy` (use `--month-first` for US files) or ISO 8601, and a time
 without an offset is read in the journal's zone (America/Sao_Paulo by
 default). Rows that cannot be read are listed with their line number and
-reason. Files that are not UTF-8 (Windows-1252) are handled by the
-dashboard upload.
+reason. Files that are not UTF-8 (Windows-1252, as Profit writes them) are
+read by both the CLI and the dashboard. Picking a Profit chart export
+(bars) here by mistake says so and points to the bars import.
 
 ### Profit operations report
 
@@ -75,16 +77,63 @@ average price and to the millisecond.
   out.
 - It covers the days the export covers; Profit exports it for a day or a
   whole month.
+- `Conta` and `ClOrdID` identify each order across exports. An order
+  exported while partially filled and again once complete counts once:
+  the later export updates it in place (same trade id, so its note stays)
+  and the import reports it as updated.
 
 ### Two exports of the same day
 
 The operations report and the order list of the same day never share fill
 ids (one prints rounded averages to the minute, the other each fill to the
-millisecond), so importing both would count every trade twice. When an
-import brings a symbol-day the journal already has, with no fill in common,
-the more precise kind wins: an order list replaces a report's day (notes on
-the replaced trades are reported, since their trades change), and a report's
-day is left out where an order list already covers it.
+millisecond), so importing both would count every trade twice. The two are
+reconciled trade by trade, within each calendar day, and only where one
+side is new in this import:
+
+- Each export's fills are cut into trades the way the journal builds them:
+  flat to flat, a reversal (one order turning a short into a long) ending
+  one trade and opening the next, never across a day. The kinds rank: an
+  order list (or another per-execution export) over an operations report,
+  over fills imported before the journal recorded the kind.
+- The same trade in both: same direction, same quantities bought and sold,
+  same average prices (to the cent, or 0.002% of the price), and start and
+  end within 90 seconds of each other (the report prints minutes). Trades
+  pair one to one, the closest first, so a trade only one file has never
+  stands in for its neighbour. The less detailed one goes: replaced in the
+  journal, or left out of this import.
+- A trade caught open: an export taken mid-trade holds a trade that has
+  not gone flat yet. When a later export has it closed (same direction,
+  same start, quantities no larger), the open part goes, whichever kind it
+  came from.
+- Trades that overlap in time but match neither way are both kept and
+  reported as a conflict, so you can check the day; nothing is removed on
+  a guess. A report trade counts as running until a minute after its
+  printed exit, since it prints minutes.
+- Trades only one file has are kept, so a midday order list and an
+  evening report of the same day add up to the whole day.
+- Exports of the same kind always merge (two accounts, or a morning and an
+  afternoon file). In an order list, rows of one order (`ClOrdID`) seen
+  again the same day are the same order updated (partially filled, then
+  complete) and count once. A file is an order list when it has a status
+  column and an executed-quantity column (`Qtd Executada`, `Filled Qty`);
+  other exports' order numbers are not used, since one order can fill in
+  several executions.
+- A replaced trade's note moves to the trade it was paired with (a
+  reversal's second trade included) when both start in the same direction;
+  any other note is reported, and kept in `notes.json`, so it can be
+  redone.
+- In an operations report, an operation that re-enters in the minute the
+  previous one left prints its entry before that exit; its entry is read
+  as just after the exit, so the two stay two trades.
+
+### Undoing an import
+
+`edgestats journal sources` lists the files the journal's fills came from;
+`edgestats journal remove <file>` (its name, its hash, or the full source as
+listed) removes the fills that file brought. The dashboard's import report
+has a **Desfazer esta importação** button doing the same. Fills that file
+had replaced do not come back: import the other file again to get its
+trades back.
 
 Re-importing the same file adds nothing: a fill's id hashes its content and
 its position among identical fills. Import overlapping statements freely.
@@ -115,8 +164,18 @@ history of the mini index read as one symbol. `--map FROM=TO` overrides it.
   B3, bring the bars from Profit with `edgestats bars import` or
   **Importar barras (Profit)** (see [data-sources.md](data-sources.md#profit--b3-bars-from-your-profit-charts));
   the import reports how many trades the bars cover and which days are
-  missing. With 1- and 5-minute bars both imported, each trade is measured
-  on the finest size that covers it, and the trade shows which one.
+  missing. With several bar sizes imported, each trade is measured on the
+  finest size that covers it, and the trade shows which one.
+- The trade chart switches between 1, 5, 15, 30 and 60 minutes (and any
+  other imported size) and between three windows: the trade with 40 bars
+  either side, the whole session, and the week before it. A window over
+  the size's bar limit shows the bars that end just after the trade, and
+  says so. A size that was
+  not imported is built from finer imported bars (1m → 15m), bucket by
+  bucket, with imported bars preferred where both exist; a size with no
+  bars at all for the trade is disabled. The x axis counts bars, not clock
+  time, so nights and weekends take no room. `[` and `]` step through the
+  sizes, and the last choice is remembered in the browser.
 - A planned stop in points on a trade's note gives its result in **R**.
 
 ## Statistics
@@ -145,7 +204,29 @@ edgestats query "eventOccurs('TRADED_WIN') WHERE eventDay('TRADED') AND gapDir =
 
 `edgestats serve` exposes `GET /api/journal` (filters `from`, `to`,
 `symbol`, `setup`, `direction`, `tag`, grouping `by`),
-`GET /api/journal/trips/:id/bars`, `PUT /api/journal/trips/:id/note`,
-`PUT /api/journal/settings` and `POST /api/journal/import`. The writes only
-accept `application/json`, from a localhost page, addressed to a local host
-name, so another website open in your browser cannot write to your journal.
+`GET /api/journal/trips/:id/bars` (`tf=1m|5m|15m|…`, `window=trade|day|week`),
+`PUT /api/journal/trips/:id/note`, `PUT /api/journal/settings`,
+`POST /api/journal/import` and `POST /api/bars/import` (Profit chart exports).
+
+The API holds your trades, and any website open in your browser can send
+requests to `127.0.0.1`, so:
+
+- every request must be addressed to a local host name (`localhost`,
+  `127.0.0.1`, `::1`) or the address `serve` listens on (`--host` or
+  `serve.host`), which stops a DNS-rebinding page from reading your
+  journal; when that address is a wildcard (`0.0.0.0`), i.e. you chose to
+  serve your network, reads also answer on any IP address, never on a
+  name;
+- only a page of the same origin may read responses or write: a localhost
+  name and the same port as the request (the dashboard, or the Vite dev
+  server proxying to it), not another program on another localhost port;
+- writes take only `application/json`, and only from this computer: the
+  connection's own address must be a loopback one (`127.0.0.1`, `::1`),
+  whatever the Host or Origin headers say. Serving your network shows the
+  journal to other devices; importing and editing stay on this computer;
+- bodies are capped before they are read: 1 MB, except a statement upload
+  (20 MB of text) and a bars upload (up to 20 files of 20 MB, about 85 MB
+  per upload);
+- unexpected errors, and file-system errors (which carry paths), answer
+  with a generic message; the details stay in the terminal running
+  `edgestats serve`.
