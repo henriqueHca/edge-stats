@@ -128,3 +128,8 @@ edgestats calendar --symbol SPY --from 2024-11-25 --to 2024-11-29
 # 2024-11-29  …T14:30:00.000Z → …T18:00:00.000Z HALF DAY   (Thanksgiving Friday)
 edgestats freshness    # calendar versions + coverage horizons
 ```
+
+A running `edgestats serve` caches the journal's trades keyed on the
+calendar folder: adding or removing a calendar file there refreshes them,
+but editing one in place does not. After editing a calendar file, restart
+`edgestats serve`.

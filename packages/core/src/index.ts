@@ -81,7 +81,7 @@ export * from "./journal/trips";
 export * from "./journal/journal";
 
 // sync
-export { syncSymbols, freshness } from "./sync";
+export { SyncFailedError, syncSymbols, freshness } from "./sync";
 export type { SyncOptions, SyncSummary, SymbolSyncSummary, FreshnessReport } from "./sync";
 
 // live board contracts

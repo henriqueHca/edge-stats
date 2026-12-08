@@ -23,6 +23,7 @@ import {
   parseProfitBars,
   profitRoot,
   saveProfitExport,
+  SyncFailedError,
   syncSymbols,
   type ParsedProfitBars,
 } from "../src/index";
@@ -313,9 +314,25 @@ describe("the import folder and the store", () => {
               tf: "1m",
               adapterOptions: { path: "no-such-folder" },
             },
+            {
+              symbol: "DEMO_AFTER",
+              adapter: "synthetic",
+              assetClass: "future",
+              tf: "1m",
+              adapterOptions: { profile: "future", seed: 7, from: "2024-01-02", to: "2024-01-03" },
+            },
           ],
         });
-        await expect(syncSymbols(store, moved)).rejects.toThrow(/returned no bars/);
+        const failed = await syncSymbols(store, moved, { untilMs: Date.UTC(2024, 0, 4) }).catch(
+          (e: unknown) => e,
+        );
+        expect(failed).toBeInstanceOf(SyncFailedError);
+        expect(String((failed as Error).message)).toMatch(
+          /^WIN: the source of WIN returned no bars/,
+        );
+        // the symbol after the failed one still synced
+        const after = await store.one("SELECT count(*) AS n FROM bars WHERE symbol = 'DEMO_AFTER'");
+        expect(Number(after?.n)).toBeGreaterThan(0);
         const still = await store.one("SELECT count(*) AS n FROM bars WHERE symbol = 'WIN'");
         expect(Number(still?.n)).toBe(37);
         expect(store.barTimeframes("WIN~WINZ26")).toEqual(["1m"]);

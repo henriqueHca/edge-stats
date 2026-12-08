@@ -17,7 +17,10 @@ uses [semantic versioning](https://semver.org/).
   of 20 MB, about 85 MB per upload); unexpected and file-system errors no
   longer echo paths to the client. On a wildcard bind (`--host 0.0.0.0`)
   reads answer on IP addresses only, and `--host` counts like
-  `serve.host`.
+  `serve.host`. Writes are accepted only over a loopback connection
+  (`127.0.0.1`, `::1`): headers are the sender's to write, so a program on
+  another machine could previously claim to be localhost when the
+  dashboard was served to the network.
 - Symbols name folders on disk, so config symbols are now 1-40 letters,
   digits, `.`, `_` or `-` (no path separators, nothing DuckDB would
   percent-encode); Profit exports must carry an asset code. A crafted
@@ -28,24 +31,36 @@ uses [semantic versioning](https://semver.org/).
 
 - Journal imports reconcile two kinds of export trade by trade instead of
   day by day: a midday order list and an evening operations report of the
-  same day now add up instead of one dropping the other's trades. A trade
-  is replaced only by the same trade (same direction and quantities, start
-  and end within 90 seconds) or, when an export caught it still open, by
-  its closed version; an overlap matching neither is kept and reported as
-  a conflict. Matching never crosses a trading day. Notes of a replaced
-  trade move to the trade replacing it, a reversal's second trade
-  included, and are written before the old fills go. An order exported
-  partially filled and again complete (same `ClOrdID`, same trading day)
-  counts once; order numbers of other exports are no longer used to merge
-  executions. Fills imported before layouts were recorded get theirs when
-  their file is imported again.
+  same day now add up instead of one dropping the other's trades. Trades
+  are cut as the journal builds them (a one-order reversal is two trades)
+  and paired one to one, closest first: a trade is replaced only by the
+  same trade (same direction, quantities and average prices, start and end
+  within 90 seconds) or, when an export caught it still open, by its
+  closed version; an overlap matching neither is kept and reported as a
+  conflict. A trade only one file has can no longer be taken for its
+  neighbour (and lost, its note moved to the wrong trade). Matching never
+  crosses a day. Notes of a replaced trade move to the trade it was paired
+  with, and are written before the old fills go. An order exported
+  partially filled and again complete (same `ClOrdID`, same day) counts
+  once, also when another day reused its number; English order lists
+  (`Filled Qty`) are recognized; order numbers of other exports are not
+  used to merge executions. Fills imported before layouts were recorded
+  get theirs when their file is imported again. A fill whose time cannot
+  be read no longer stops an import.
+- Operations reports: an operation re-entering in the minute the previous
+  one left (its printed entry falls before that exit) stays its own trade
+  instead of merging with it.
 - Profit bars: a sync whose source now returns no bars (a mistyped
-  folder) fails and keeps the stored bars; an export is pruned only when a
+  folder) fails and keeps the stored bars, and the other symbols still
+  sync (`SyncFailedError` names the ones that failed); a rebuild whose
+  swap fails and whose undo fails too keeps the previous bars in `tmp/`
+  and says where, instead of deleting them; an export is pruned only when a
   newer file holds every one of its bars (a shorter export arriving after
   a fuller one no longer deletes the fuller one); a single-bar export is
   refused, since its bar size cannot be read.
 - Journal page: `1.000` in the stop field is refused instead of read as
-  1; the trade chart shows a long trade's entry; the detail panel scrolls
+  1; the trade chart shows a long trade's entry, and a trade in the last
+  bar of a long window; the detail panel scrolls
   into view only when it is off screen. CLI: an empty `--fee` value is
   refused.
 - Profit bars: a sync that fails half way keeps the symbol's previous bars
@@ -76,9 +91,16 @@ uses [semantic versioning](https://semver.org/).
   only the hover overlay when the pointer moves over the chart. Finished
   trades are indexed by id (a chart switch no longer scans every trade),
   a symbol's stored bar sizes are read once per bars version, and parsed
-  Profit exports are held up to a million bars.
+  Profit exports are held up to a million bars (a sync over a larger
+  folder keeps what fits instead of evicting the files it reads next), and
+  a bars upload lets the server answer between files.
 
 ### Added
+
+- Undo a journal import: `edgestats journal sources` lists the imported
+  files, `edgestats journal remove <file>` (or **Desfazer esta importação**
+  on the import report, `POST /api/journal/remove`) removes the fills one
+  file brought. `edgestats bars drop <symbol>` empties a symbol on purpose.
 
 - Journal trade chart: switch the bar size (1, 5, 15, 30, 60 minutes and any
   imported size) and the window (around the trade, the whole session, the

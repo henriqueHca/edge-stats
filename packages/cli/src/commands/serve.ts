@@ -30,6 +30,7 @@ import {
   loadJournalSettings,
   parseFillsCsv,
   refreshTradeTagsFromJournal,
+  removeJournalSource,
   saveJournalSettings,
   saveTripNote,
   toJournalFills,
@@ -141,6 +142,8 @@ const barsImportSchema = z.object({
     .max(BARS_IMPORT_MAX_FILES),
 });
 
+const journalRemoveSchema = z.object({ source: z.string().min(1).max(500) });
+
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 const sessionBarsQuerySchema = z.object({
@@ -158,6 +161,21 @@ function originUrl(origin: string): URL | null {
 
 /** Wildcard bind addresses: the user chose to serve beyond this machine. */
 const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "[::]"]);
+
+/**
+ * The address a request came from, when it came over a socket (a request
+ * built in-process, as tests do, has none).
+ */
+function remoteAddress(c: Context): string | null {
+  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  return env?.incoming?.socket?.remoteAddress ?? null;
+}
+
+/** 127.0.0.0/8 or ::1, also written as an IPv4-mapped IPv6 address. */
+function isLoopback(address: string): boolean {
+  const a = address.replace(/^::ffff:/i, "");
+  return a === "::1" || (isIP(a) === 4 && a.startsWith("127."));
+}
 
 /** An IP address written as such (a DNS-rebinding page can only use a name). */
 function isLiteralIp(host: string): boolean {
@@ -201,7 +219,11 @@ export function buildApp(ctx: CliContext, bindHost: string = ctx.config.serve.ho
       proxies to it). Another program on another localhost port is turned
       away, and http://localhost.example.com is not localhost;
     - every write (any method but GET/HEAD/OPTIONS) takes only JSON, which
-      makes a browser send a CORS preflight that other origins fail.
+      makes a browser send a CORS preflight that other origins fail, and
+      only from this computer: the connection's own address must be a
+      loopback one. Headers (Host, Origin) are the sender's to write, so
+      when you serve your network a program on another machine could
+      claim to be localhost; the socket address it cannot fake.
   */
   const sameLocalOrigin = (origin: string, requestUrl: string): boolean => {
     const o = originUrl(origin);
@@ -217,13 +239,29 @@ export function buildApp(ctx: CliContext, bindHost: string = ctx.config.serve.ho
       return c.json({ error: "the API only answers on a local host name" }, 403);
     }
     if (write) {
+      const from = remoteAddress(c);
+      if (from !== null && !isLoopback(from)) {
+        return c.json(
+          {
+            error:
+              "API writes are only accepted from this computer: open the dashboard at http://localhost to import or edit",
+          },
+          403,
+        );
+      }
       const type = c.req.header("content-type") ?? "";
       if (!type.toLowerCase().startsWith("application/json")) {
         return c.json({ error: "API writes take application/json" }, 415);
       }
       const origin = c.req.header("origin");
       if (origin !== undefined && !sameLocalOrigin(origin, c.req.url)) {
-        return c.json({ error: "API writes are only accepted from this dashboard's page" }, 403);
+        return c.json(
+          {
+            error:
+              "API writes are only accepted from the dashboard served here, opened at a localhost address",
+          },
+          403,
+        );
       }
     }
     await next();
@@ -368,8 +406,9 @@ export function buildApp(ctx: CliContext, bindHost: string = ctx.config.serve.ho
     } catch (err) {
       return c.json({ error: publicMessage(err) }, 400);
     }
+    const source = `${body.filename.replace(/[^\w.\- ]/g, "_")} (${parsed.contentHash})`;
     const fills = toJournalFills(parsed.fills, {
-      source: `${body.filename.replace(/[^\w.\- ]/g, "_")} (${parsed.contentHash})`,
+      source,
       storeSymbols: ctx.config.symbols.map((s) => s.symbol),
       map: body.map ?? {},
     });
@@ -389,7 +428,19 @@ export function buildApp(ctx: CliContext, bindHost: string = ctx.config.serve.ho
       skipped: parsed.skipped,
       multipliers,
       taggedDays,
+      source,
     });
+  });
+  app.post("/api/journal/remove", async (c) => {
+    const { source } = journalRemoveSchema.parse(await c.req.json());
+    let result: ReturnType<typeof removeJournalSource>;
+    try {
+      result = removeJournalSource(ctx.dataDir, source);
+    } catch (err) {
+      return c.json({ error: publicMessage(err) }, 400);
+    }
+    await refreshTradeTagsFromJournal(ctx.store, ctx.config);
+    return c.json(result);
   });
 
   app.post("/api/bars/import", async (c) => {
@@ -409,6 +460,11 @@ export function buildApp(ctx: CliContext, bindHost: string = ctx.config.serve.ho
         name: e.name,
         error: e.cause !== undefined ? publicMessage(e.cause) : e.error,
       })),
+      symbols: imported.symbols.map(({ syncCause, syncError, ...s }) =>
+        syncError === undefined
+          ? s
+          : { ...s, syncError: syncCause !== undefined ? publicMessage(syncCause) : syncError },
+      ),
     };
     if (result.files.length === 0) {
       // Nothing usable: the reasons travel as the error too, so a client that

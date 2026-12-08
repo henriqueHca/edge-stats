@@ -238,7 +238,7 @@ export function toJournalFills(
   const storeSymbols = [...opts.storeSymbols];
   for (const f of fills) {
     if (f.executedAt === undefined) continue;
-    const key = [f.symbol, f.side, f.quantity, f.price, f.executedAt].join("|");
+    const key = [f.symbol, f.side, f.quantity, f.price, f.printedAt ?? f.executedAt].join("|");
     const n = seen.get(key) ?? 0;
     seen.set(key, n + 1);
     const id = createHash("sha256").update(`${key}|${n}`).digest("hex").slice(0, 16);

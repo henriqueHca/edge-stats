@@ -332,7 +332,9 @@ export class Store {
    *   moved or emptied, every file unreadable), the stored bars are kept
    *   and this throws: an empty source never wipes a symbol.
    * - The old folders are moved aside, the new ones moved in, and the old
-   *   ones deleted last; a failed move puts the old ones back.
+   *   ones deleted last; a failed move puts the old ones back. If putting
+   *   them back fails too, they stay in tmp/ (never deleted) and the error
+   *   names the folder to move back by hand.
    * Staging and the set-aside folders live in tmp/, beside bars/ in the
    * data dir (renames, not copies, outside the bars view's glob so no read
    * sees a half-built series).
@@ -347,6 +349,7 @@ export class Store {
     mkdirSync(staging, { recursive: true });
     let failed = false;
     let failure: unknown;
+    let keepAside = false;
     try {
       await fill(staging);
       const built = readdirSync(staging).filter(
@@ -355,7 +358,7 @@ export class Store {
       const current = this.symbolFamilyDirs(symbol).filter((dir) => existsSync(dir));
       if (built.length === 0 && current.length > 0) {
         throw new Error(
-          `the source of ${symbol} returned no bars; its stored bars were kept (check that its export files are where the config says)`,
+          `the source of ${symbol} returned no bars; its stored bars were kept. Put its export files back where the config says, or, to empty the symbol on purpose, run \`edgestats bars drop ${symbol}\``,
         );
       }
       mkdirSync(aside, { recursive: true });
@@ -372,16 +375,43 @@ export class Store {
           placed.push(target);
         }
       } catch (err) {
-        for (const dir of placed) rmSync(dir, { recursive: true, force: true });
-        for (const dir of moved) renameSync(join(aside, basename(dir)), dir);
+        // Undo what can be undone, each step on its own; the old bars are
+        // deleted only once every one of them is back in place.
+        for (const dir of placed) {
+          try {
+            rmSync(dir, { recursive: true, force: true });
+          } catch {
+            // the rename back below then fails and keeps the old bars aside
+          }
+        }
+        for (const dir of moved) {
+          try {
+            renameSync(join(aside, basename(dir)), dir);
+          } catch {
+            keepAside = true;
+          }
+        }
+        if (keepAside) {
+          throw new Error(
+            `rebuilding ${symbol} failed (${err instanceof Error ? err.message : String(err)}) and its previous bars could not be put back: they are kept in ${aside}; move its folders back into bars/ by hand`,
+            { cause: err },
+          );
+        }
         throw err;
       }
     } catch (err) {
       failed = true;
       failure = err;
     }
-    rmSync(staging, { recursive: true, force: true });
-    rmSync(aside, { recursive: true, force: true });
+    // Leftovers in tmp/ are harmless (outside the bars view): a cleanup
+    // that fails never turns a good rebuild into a failed one.
+    for (const dir of keepAside ? [staging] : [staging, aside]) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // left in tmp/
+      }
+    }
     try {
       await this.refreshBarsView();
     } catch (err) {

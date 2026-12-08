@@ -122,6 +122,9 @@ const ALIASES = {
     "qty",
     "quantity",
     "filled qty",
+    "filled quantity",
+    "executed qty",
+    "executed quantity",
     "size",
   ],
   price: [
@@ -158,7 +161,8 @@ const ALIASES = {
   date: ["data", "data execucao", "data do negocio", "data negocio", "data pregao", "date"],
   time: ["hora", "horario", "hora execucao"],
   // Order lists: the order's id and account, so a re-export recognizes it
-  // (read only in an order list: status and executed-quantity columns).
+  // (read only in an order list: a status column and an executed-quantity
+  // column, see EXECUTED_QUANTITY).
   orderId: ["clordid", "id ordem", "id da ordem", "numero ordem", "order id", "orderid"],
   account: ["conta", "account"],
   // Round-trip layout.
@@ -333,6 +337,61 @@ function refineExit(entryAt: string, exitAt: string, durationMs: number | null):
   const candidate = Date.parse(entryAt) + durationMs;
   if (candidate >= exitMs && candidate < exitMs + 60_000) return new Date(candidate).toISOString();
   return exitAt;
+}
+
+/**
+ * Quantity headers that mean "executed so far": with a status column they
+ * mark an order list (Profit's "Lista de Ordens" prints "Qtd Executada";
+ * English platforms print "Filled Qty"), where one row is one order.
+ */
+const EXECUTED_QUANTITY = new Set([
+  "qtd executada",
+  "quantidade executada",
+  "qtd exec",
+  "filled qty",
+  "filled quantity",
+  "executed qty",
+  "executed quantity",
+]);
+
+/**
+ * Keep a report's operations of one symbol apart. Each operation ends flat
+ * before the next starts, but entries print to the minute while an exit
+ * refined from the holding time is exact: out at 10:05:05, back in at
+ * 10:05:40 prints the re-entry as 10:05:00, before the exit, and the two
+ * operations would read as one trade. Such an entry moves to just after
+ * the previous exit, still inside its printed minute (`printedAt` keeps
+ * the printed time for the fill's id). Operations that truly overlap (two
+ * accounts in one file) are more than a minute apart and stay as printed.
+ */
+function separateOperations(fills: TradeFill[]): void {
+  const bySymbol = new Map<string, { entry: TradeFill; exit: TradeFill }[]>();
+  for (let i = 0; i + 1 < fills.length; i += 2) {
+    const entry = fills[i];
+    const exit = fills[i + 1];
+    if (entry === undefined || exit === undefined) continue;
+    const ops = bySymbol.get(entry.symbol) ?? [];
+    ops.push({ entry, exit });
+    bySymbol.set(entry.symbol, ops);
+  }
+  const ms = (f: TradeFill): number => Date.parse(f.executedAt ?? "");
+  const move = (f: TradeFill, to: number): void => {
+    f.printedAt ??= f.executedAt;
+    f.executedAt = new Date(to).toISOString();
+  };
+  for (const ops of bySymbol.values()) {
+    ops.sort((a, b) => ms(a.entry) - ms(b.entry) || ms(a.exit) - ms(b.exit));
+    for (let k = 1; k < ops.length; k += 1) {
+      const prev = ops[k - 1];
+      const op = ops[k];
+      if (prev === undefined || op === undefined) continue;
+      const prevExit = ms(prev.exit);
+      const entry = ms(op.entry);
+      if (entry % 60_000 !== 0 || prevExit < entry || prevExit >= entry + 60_000) continue;
+      move(op.entry, prevExit + 1);
+      if (ms(op.exit) <= prevExit + 1) move(op.exit, prevExit + 2);
+    }
+  }
 }
 
 /** Parse a number in the file's convention; null when it is not one. */
@@ -520,7 +579,7 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
   // not read there (each execution is its own fill).
   const quantityHeader =
     layout.layout === "fills" ? (headers[layout.cols.quantity ?? -1] ?? "") : "";
-  const orderList = statusIdx >= 0 && /exec/.test(quantityHeader);
+  const orderList = statusIdx >= 0 && EXECUTED_QUANTITY.has(quantityHeader);
   if (fees.length > 0) columns.fee = fees.map((i) => rawHeaders[i]).join(" + ");
 
   const fills: TradeFill[] = [];
@@ -659,6 +718,8 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
       executedAt: exitAt,
     });
   }
+  // Round-trip rows push their fills in pairs (entry, exit).
+  if (layout.layout === "round-trips") separateOperations(fills);
 
   return {
     layout: layout.layout,

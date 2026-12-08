@@ -186,6 +186,8 @@ export interface JournalImportResult {
   kept: { symbol: string; date: string; skipped: number }[];
   /** Overlapping trades from another kind of export that do not match: both kept. */
   conflicts: { symbol: string; date: string; trades: number }[];
+  /** The file as the journal records it; `journalRemove` undoes the import. */
+  source: string;
 }
 
 export interface BarsImportResult {
@@ -207,6 +209,8 @@ export interface BarsImportResult {
     symbol: string;
     configured: boolean;
     conflict: string | null;
+    /** Syncing this symbol failed; its stored bars were kept. */
+    syncError?: string;
     timeframes: { tf: string; bars: number; from: string | null; to: string | null }[];
   }[];
   coverage: { symbol: string; trades: number; withBars: number; missingDays: string[] }[];
@@ -258,6 +262,9 @@ export const api = {
     decimal?: "," | ".";
     monthFirst?: boolean;
   }) => post<JournalImportResult>("/api/journal/import", body),
+  /** Undo an import: remove the fills one file brought. */
+  journalRemove: (source: string) =>
+    post<{ source: string; removed: number; total: number }>("/api/journal/remove", { source }),
   /** Profit chart exports (bytes as base64): saved, configured and synced. */
   barsImport: (files: { name: string; base64: string }[]) =>
     post<BarsImportResult>("/api/bars/import", { files }),

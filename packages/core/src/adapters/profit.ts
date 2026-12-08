@@ -285,23 +285,39 @@ export function readProfitFile(file: string): ParsedProfitBars {
   Parsed exports, kept while their file is unchanged: `edgestats serve`
   re-syncs on every upload, and re-reading a folder of untouched exports
   was most of the cost. Keyed by path, checked by size and mtime. A parsed
-  bar costs about 200 bytes, so the cache holds at most PARSED_MAX_BARS
-  bars (about 200 MB), dropping the least recently read file first, and
-  forgets a file once it leaves its folder.
+  bar costs about 150 to 200 bytes, so the cache holds at most
+  PARSED_MAX_BARS bars (about 200 MB), dropping the least recently read
+  file first, and forgets a file once it leaves its folder.
+  A sync reads the whole folder in the same order every time. With plain
+  least-recently-used eviction, a folder over the limit would evict, file
+  by file, the very files the same pass reads next, and no file would ever
+  be found cached. So the files a pass has read are kept for that pass:
+  when the cache is full of them, the next files are read but not kept,
+  and the files that fit stay cached from one sync to the next.
 */
 const PARSED_MAX_BARS = 1_000_000;
 const parsedFiles = new Map<string, { size: number; mtimeMs: number; parsed: ParsedProfitBars }>();
 let parsedBars = 0;
 
-function rememberParsed(file: string, size: number, mtimeMs: number, parsed: ParsedProfitBars) {
+function rememberParsed(
+  file: string,
+  size: number,
+  mtimeMs: number,
+  parsed: ParsedProfitBars,
+  /** Files the current pass read: never evicted for this one. */
+  keep: ReadonlySet<string> = new Set(),
+) {
   forgetParsed(file);
-  parsedFiles.set(file, { size, mtimeMs, parsed });
-  parsedBars += parsed.bars.length;
   for (const [key, entry] of parsedFiles) {
-    if (parsedBars <= PARSED_MAX_BARS || key === file) break;
+    if (parsedBars + parsed.bars.length <= PARSED_MAX_BARS) break;
+    if (keep.has(key)) continue;
     parsedFiles.delete(key);
     parsedBars -= entry.parsed.bars.length;
   }
+  // Still no room (the pass's own files fill it): read, not kept.
+  if (parsedBars + parsed.bars.length > PARSED_MAX_BARS && parsedFiles.size > 0) return;
+  parsedFiles.set(file, { size, mtimeMs, parsed });
+  parsedBars += parsed.bars.length;
 }
 
 function forgetParsed(file: string): void {
@@ -311,7 +327,7 @@ function forgetParsed(file: string): void {
   parsedBars -= entry.parsed.bars.length;
 }
 
-function readProfitFileCached(file: string): ParsedProfitBars {
+function readProfitFileCached(file: string, keep?: ReadonlySet<string>): ParsedProfitBars {
   const st = statSync(file);
   const hit = parsedFiles.get(file);
   if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
@@ -321,7 +337,7 @@ function readProfitFileCached(file: string): ParsedProfitBars {
     return hit.parsed;
   }
   const parsed = readProfitFile(file);
-  rememberParsed(file, st.size, st.mtimeMs, parsed);
+  rememberParsed(file, st.size, st.mtimeMs, parsed, keep);
   return parsed;
 }
 
@@ -458,7 +474,7 @@ export const profitAdapter: Adapter = {
       await new Promise((r) => setImmediate(r));
       let p: ParsedProfitBars;
       try {
-        p = readProfitFileCached(file);
+        p = readProfitFileCached(file, listed);
       } catch (err) {
         ctx.log(`profit: skipped ${file}: ${err instanceof Error ? err.message : String(err)}`);
         continue;

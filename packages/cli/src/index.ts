@@ -18,20 +18,24 @@ import {
   renderDslError,
   runPreset,
   runQuery,
+  SyncFailedError,
   syncSymbols,
   findSymbol,
   type ExportFormat,
+  type SyncSummary,
 } from "@luxalgo/edge-stats";
 import { openContext } from "./context";
 import { runInit } from "./commands/init";
 import { runBench } from "./commands/bench";
-import { runBarsImport } from "./commands/bars";
+import { runBarsDrop, runBarsImport } from "./commands/bars";
 import { runTradesImport, runTradesStatus } from "./commands/trades";
 import {
   runJournalConfig,
   runJournalImport,
   runJournalList,
   runJournalNote,
+  runJournalRemove,
+  runJournalSources,
   runJournalStats,
 } from "./commands/journal";
 import { runLiveAlerts, runLiveOnce, runLiveReplay, runLiveWatch } from "./commands/live";
@@ -106,11 +110,20 @@ program
   .action(async (opts: { symbol?: string[]; full: boolean }) => {
     const ctx = await openContext(dirOpt());
     try {
-      const summary = await syncSymbols(ctx.store, ctx.config, {
-        symbols: opts.symbol,
-        full: opts.full,
-        log: (msg) => console.log(pc.dim(msg)),
-      });
+      let summary: SyncSummary;
+      let failure: SyncFailedError | null = null;
+      try {
+        summary = await syncSymbols(ctx.store, ctx.config, {
+          symbols: opts.symbol,
+          full: opts.full,
+          log: (msg) => console.log(pc.dim(msg)),
+        });
+      } catch (err) {
+        if (!(err instanceof SyncFailedError)) throw err;
+        // The other symbols synced: show them, then what failed.
+        failure = err;
+        summary = err.summary;
+      }
       for (const s of summary.symbols) {
         console.log(`${s.symbol}: +${s.barsInserted} bars (adapter ${s.adapter})`);
       }
@@ -121,6 +134,7 @@ program
             .join(", ")}`,
         ),
       );
+      if (failure !== null) fail(`sync failed for:\n${failure.message}`);
     } catch (err) {
       handleError(err);
     } finally {
@@ -367,6 +381,22 @@ bars
     }
   });
 
+bars
+  .command("drop <symbol>")
+  .description(
+    "remove a symbol's stored bars on purpose (every size and contract); its export files stay",
+  )
+  .action(async (symbol: string) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      await runBarsDrop(ctx, symbol);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
 /** Fails on a zone name Intl does not know (a typo would shift every trade's hours). */
 function checkZone(zone: string): void {
   try {
@@ -506,6 +536,36 @@ journal
       }
     },
   );
+
+journal
+  .command("sources")
+  .description("the statement files the journal's fills came from")
+  .action(async () => {
+    const ctx = await openContext(dirOpt());
+    try {
+      runJournalSources(ctx);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
+
+journal
+  .command("remove <source>")
+  .description(
+    "undo an import: remove the fills one file brought (its name, hash or full source as `journal sources` lists it)",
+  )
+  .action(async (source: string) => {
+    const ctx = await openContext(dirOpt());
+    try {
+      await runJournalRemove(ctx, source);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      await ctx.store.close();
+    }
+  });
 
 journal
   .command("config")

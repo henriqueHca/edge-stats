@@ -305,9 +305,15 @@ the root.
 
 The rebuild is staged: the new bars are written aside and swapped in at the
 end, so a sync that fails half way leaves the symbol's previous bars in
-place. An export that falls entirely inside a newer export of the same
-contract and size is removed from the folder (the newer one holds the same
-bars, final), and the import reports it as replaced. A file whose ninth
+place. A folder that now yields no bars at all (moved, renamed, an
+unplugged drive) is an error, not an empty symbol: the stored bars stay,
+the other symbols still sync, and the message says so. To empty a symbol
+on purpose, run `edgestats bars drop <symbol>`. An export is removed from
+the folder when another export of the same contract and size holds every
+one of its bars and more (whichever was imported first); the import
+reports it as replaced. Two exports with the same bars (a re-export with
+final values) both stay, and the one that reaches further wins bar by
+bar. A file whose ninth
 column (contracts) is missing imports with a warning: its volume reads as
 0, which matters when two contracts compete for a roll day.
 

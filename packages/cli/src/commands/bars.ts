@@ -21,8 +21,10 @@ import {
   parseConfig,
   profitImportDir,
   saveProfitExport,
+  SyncFailedError,
   syncSymbols,
   type SavedProfitExport,
+  type SyncSummary,
   type SymbolConfig,
 } from "@luxalgo/edge-stats";
 import type { CliContext } from "../context";
@@ -39,6 +41,9 @@ export interface BarSymbolResult {
   configured: boolean;
   /** Set when the symbol exists on another adapter, so the exports are kept but not used. */
   conflict: string | null;
+  /** Set when syncing the symbol failed (its stored bars are kept); `syncCause` is the error, for the server to vet. */
+  syncError?: string;
+  syncCause?: unknown;
   /** Bars in the store per bar size, finest first. */
   timeframes: { tf: string; bars: number; from: string | null; to: string | null }[];
 }
@@ -111,6 +116,27 @@ function minutesOf(tf: string): number {
 */
 let importQueue: Promise<unknown> = Promise.resolve();
 
+/**
+ * Empty a symbol on purpose: drop all its stored bars (every size and
+ * contract series). Its export files and config entry stay; with the
+ * exports gone too, the next sync leaves it empty instead of refusing.
+ */
+export async function runBarsDrop(ctx: CliContext, symbol: string): Promise<void> {
+  const name = symbol.toUpperCase();
+  if (!ctx.config.symbols.some((s) => s.symbol === name)) {
+    fail(`'${name}' is not a configured symbol`);
+  }
+  const before = ctx.store.barTimeframes(name);
+  await ctx.store.dropSymbolBars(name);
+  for (const tf of before) {
+    const sym = ctx.config.symbols.find((s) => s.symbol === name);
+    if (sym) await ctx.store.clearWatermark(name, tf, sym.adapter);
+  }
+  console.log(
+    `${pc.bold("bars drop")}  ${name}: stored bars removed${before.length > 0 ? ` (${before.join(", ")})` : " (it had none)"}`,
+  );
+}
+
 export function importBarFiles(
   ctx: CliContext,
   files: BarFile[],
@@ -135,6 +161,8 @@ async function importBarFilesNow(
     return profitImportDir(ctx.dataDir, typeof path === "string" ? path : undefined);
   };
   for (const f of files) {
+    // Parsing a large export takes a moment: let the server answer between files.
+    await new Promise((r) => setImmediate(r));
     try {
       saved.push(saveProfitExport(ctx.dataDir, f.name, f.bytes, dirFor));
     } catch (err) {
@@ -176,7 +204,24 @@ async function importBarFilesNow(
 
   const symbols: BarSymbolResult[] = [];
   if (toSync.length > 0) {
-    const summary = await syncSymbols(ctx.store, ctx.config, { symbols: toSync, log });
+    let summary: SyncSummary;
+    try {
+      summary = await syncSymbols(ctx.store, ctx.config, { symbols: toSync, log });
+    } catch (err) {
+      if (!(err instanceof SyncFailedError)) throw err;
+      // The other symbols synced; the failed ones are reported with them.
+      summary = err.summary;
+      for (const f of err.failures) {
+        symbols.push({
+          symbol: f.symbol,
+          configured: added.some((a) => a.symbol === f.symbol),
+          conflict: null,
+          syncError: f.error instanceof Error ? f.error.message : String(f.error),
+          syncCause: f.error,
+          timeframes: [],
+        });
+      }
+    }
     for (const s of summary.symbols) {
       const rows = await ctx.store.all(
         `SELECT tf, count(*) AS n, min(ts) AS lo, max(ts) AS hi FROM bars
@@ -235,6 +280,10 @@ export async function runBarsImport(ctx: CliContext, paths: string[]): Promise<v
   for (const s of result.symbols) {
     if (s.conflict) {
       console.log(pc.yellow(s.conflict));
+      continue;
+    }
+    if (s.syncError !== undefined) {
+      console.log(pc.red(`${s.symbol}: ${s.syncError}`));
       continue;
     }
     console.log(

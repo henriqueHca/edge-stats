@@ -371,7 +371,57 @@ describe("trade journal API", () => {
     expect(otherPort.headers.get("access-control-allow-origin")).toBeNull();
   });
 
-  it("on a wildcard bind answers reads on IP addresses only, and writes still only locally", async () => {
+  it("undoes an import through the API", async () => {
+    const csv = [
+      "symbol,side,quantity,price,executed at",
+      "UNDO_X,buy,1,10,2024-02-01T15:00:00Z",
+      "UNDO_X,sell,1,11,2024-02-01T15:10:00Z",
+    ].join("\n");
+    const imported = await send("POST", "/api/journal/import", { csv, filename: "undo.csv" });
+    expect(imported.status).toBe(200);
+    const source = String(imported.body.source);
+    expect(source).toMatch(/^undo\.csv \(/);
+    const removed = await send("POST", "/api/journal/remove", { source });
+    expect(removed).toMatchObject({ status: 200, body: { removed: 2 } });
+    const again = await send("POST", "/api/journal/remove", { source });
+    expect(again.status).toBe(400);
+    expect(String(again.body.error)).toMatch(/no imported file/);
+  });
+
+  it("takes writes only from this computer, whatever the headers claim", async () => {
+    const lan = buildApp(appCtx, "0.0.0.0");
+    const write = (from: string, host: string) =>
+      lan.request(
+        `http://${host}/api/journal/settings`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tags: ["x"] }),
+        },
+        { incoming: { socket: { remoteAddress: from } } },
+      );
+    // Another machine claiming to be localhost, with no Origin.
+    expect((await write("192.168.0.20", "localhost:3343")).status).toBe(403);
+    expect((await write("::ffff:192.168.0.20", "localhost:3343")).status).toBe(403);
+    // This computer, over IPv4, IPv6 or IPv4-mapped IPv6.
+    expect((await write("127.0.0.1", "localhost:3343")).status).toBe(200);
+    expect((await write("::1", "localhost:3343")).status).toBe(200);
+    expect((await write("::ffff:127.0.0.1", "localhost:3343")).status).toBe(200);
+    // Bound to a LAN address, a LAN client needs no forged header: still refused.
+    const ip = buildApp(appCtx, "192.168.0.10");
+    const res = await ip.request(
+      "http://192.168.0.10:3343/api/journal/settings",
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tags: ["x"] }),
+      },
+      { incoming: { socket: { remoteAddress: "192.168.0.20" } } },
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it("on a wildcard bind answers reads on IP addresses only, and not on names", async () => {
     const lan = buildApp(appCtx, "0.0.0.0");
     expect((await lan.request("http://192.168.0.10:3343/api/health")).status).toBe(200);
     expect((await lan.request("http://[fe80::1]:3343/api/health")).status).toBe(200);

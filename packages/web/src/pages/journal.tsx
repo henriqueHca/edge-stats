@@ -138,7 +138,7 @@ const MESSAGE_PT: [RegExp, string | ((...m: string[]) => string)][] = [
   [
     /the source of (\S+) returned no bars.*/,
     (_, sym) =>
-      `nenhum candle de ${sym} foi lido (a pasta das exportações mudou ou está vazia?); os candles que já estavam guardados foram mantidos`,
+      `nenhum candle de ${sym} foi lido (a pasta das exportações mudou ou está vazia?); os candles que já estavam guardados foram mantidos. Para esvaziar o símbolo de propósito, rode edgestats bars drop ${sym}`,
   ],
   [
     /not a Profit chart export.*/,
@@ -166,8 +166,20 @@ const MESSAGE_PT: [RegExp, string | ((...m: string[]) => string)][] = [
   ],
   [/unknown time zone '(.*)'/, (_, tz) => `fuso horário desconhecido: '${tz}'`],
   [
-    /the API only answers on a local host name|API writes are only accepted from a localhost page/,
+    /the API only answers on a local host name|API writes are only accepted from the dashboard served here.*/,
     "o diário só aceita pedidos do próprio painel, aberto em localhost",
+  ],
+  [
+    /API writes are only accepted from this computer.*/,
+    "importar e editar só funciona no computador onde o edgestats serve roda: abra o painel em http://localhost",
+  ],
+  [
+    /the server could not read or write a file.*/,
+    "o servidor não conseguiu ler ou gravar um arquivo; os detalhes estão no terminal onde o edgestats serve está rodando",
+  ],
+  [
+    /no imported file '(.*)' in the journal.*/,
+    (_, name) => `o arquivo '${name}' não está mais no diário (a importação já foi desfeita?)`,
   ],
   [/API writes take application\/json/, "pedido em formato inesperado; recarregue a página"],
   [
@@ -497,6 +509,13 @@ function BarsImportReport({ result, onClose }: { result: BarsImportResult; onClo
               </div>
             ))}
           {result.symbols
+            .filter((s) => s.syncError !== undefined)
+            .map((s) => (
+              <div key={`e-${s.symbol}`} className="text-xs text-warning">
+                {s.symbol}: {ptMessage(s.syncError ?? "")}
+              </div>
+            ))}
+          {result.symbols
             .filter((s) => !s.conflict && s.timeframes.length > 0)
             .map((s) => (
               <div key={`s-${s.symbol}`} className="stat font-mono text-[11px] text-faint">
@@ -537,7 +556,65 @@ function BarsImportReport({ result, onClose }: { result: BarsImportResult; onClo
   );
 }
 
-function ImportReport({ result, onClose }: { result: JournalImportResult; onClose: () => void }) {
+/**
+ * Undo an import: the fills this file brought go. What it had replaced does
+ * not come back (the other file has to be imported again), which the
+ * confirmation says.
+ */
+function UndoImport({ source, onUndone }: { source: string; onUndone: () => void }) {
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  const [error, setError] = useState<Error | null>(null);
+  const [removed, setRemoved] = useState(0);
+  if (state === "done") {
+    return (
+      <div className="mt-3 text-xs text-muted-foreground">
+        Importação desfeita: {removed} execução(ões) deste arquivo removidas. Se ele tinha
+        substituído trades de outro arquivo, importe aquele arquivo de novo.
+      </div>
+    );
+  }
+  return (
+    <div className="mt-3">
+      <Button
+        disabled={state === "busy"}
+        onClick={() => {
+          if (
+            !window.confirm(
+              "Remover do diário as execuções que este arquivo trouxe? O que ele substituiu não volta: importe o outro arquivo de novo depois.",
+            )
+          )
+            return;
+          setState("busy");
+          setError(null);
+          api
+            .journalRemove(source)
+            .then((r) => {
+              setRemoved(r.removed);
+              setState("done");
+              onUndone();
+            })
+            .catch((err: unknown) => {
+              setError(err instanceof Error ? err : new Error(String(err)));
+              setState("idle");
+            });
+        }}
+      >
+        {state === "busy" ? "Desfazendo…" : "Desfazer esta importação"}
+      </Button>
+      {error ? <JErrorNote error={error} compact /> : null}
+    </div>
+  );
+}
+
+function ImportReport({
+  result,
+  onClose,
+  onUndone,
+}: {
+  result: JournalImportResult;
+  onClose: () => void;
+  onUndone: () => void;
+}) {
   return (
     <Panel className="mt-6 p-4">
       <div className="flex items-start justify-between gap-4">
@@ -613,8 +690,9 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
           {(result.conflicts ?? []).map((c) => (
             <div key={`c-${c.symbol}-${c.date}`} className="mt-2 text-xs text-warning">
               {c.symbol} em {fmtDate(c.date)}: {c.trades} trade(s) deste arquivo se sobrepõem no
-              tempo a trades de outro tipo de exportação, mas não batem (lado, quantidade ou horário
-              diferentes). Mantive os dois: confira se o dia não está contando um trade em dobro.
+              tempo a trades de outro tipo de exportação, mas não batem (lado, quantidade, preço ou
+              horário diferentes). Mantive os dois: confira se o dia não está contando um trade em
+              dobro e, se estiver, desfaça esta importação.
             </div>
           ))}
           {result.skipped.some((s) => s.reason === "order not executed") ? (
@@ -636,6 +714,9 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
                 ? "; …"
                 : ""}
             </div>
+          ) : null}
+          {result.added + result.updated > 0 && result.source ? (
+            <UndoImport source={result.source} onUndone={onUndone} />
           ) : null}
         </div>
         <button
@@ -1119,8 +1200,9 @@ function TripDetail({
   );
   const tz = settings.timeZone;
   const panel = useRef<HTMLDivElement>(null);
-  // Bring the chart into view when asked (see JournalPage) and it is off
-  // screen; otherwise leave the page where it is.
+  // Bring the chart into view when asked (see JournalPage) and its top is
+  // not in the upper 60% of the screen (above it, or so low that little of
+  // the chart shows); otherwise leave the page where it is.
   useEffect(() => {
     const el = panel.current;
     if (!el || !scrollIntoView) return;
@@ -1475,9 +1557,10 @@ export function JournalPage() {
   const [shown, setShown] = useState(TABLE_PAGE);
   const queryKey = JSON.stringify(query);
   useEffect(() => setShown(TABLE_PAGE), [queryKey]);
-  // Opening a trade scrolls to its chart on a phone (it is screens above
-  // the row) and for the first trade opened; going through trades one
-  // after another on a wide screen keeps the table where it is.
+  // Opening a trade scrolls to its chart below Tailwind's lg breakpoint
+  // (1024px: the detail stacks screens away from the row) and whenever no
+  // trade was open (the first one, or after closing one); going through
+  // trades one after another on a wide screen keeps the table where it is.
   const scrollToDetail = useRef(true);
   const onSelect = useCallback((id: string) => {
     setSelected((s) => {
@@ -1517,7 +1600,9 @@ export function JournalPage() {
         </div>
       </div>
 
-      {imported ? <ImportReport result={imported} onClose={() => setImported(null)} /> : null}
+      {imported ? (
+        <ImportReport result={imported} onClose={() => setImported(null)} onUndone={view.reload} />
+      ) : null}
       {barsImported ? (
         <BarsImportReport result={barsImported} onClose={() => setBarsImported(null)} />
       ) : null}

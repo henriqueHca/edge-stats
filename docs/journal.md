@@ -87,35 +87,53 @@ average price and to the millisecond.
 The operations report and the order list of the same day never share fill
 ids (one prints rounded averages to the minute, the other each fill to the
 millisecond), so importing both would count every trade twice. The two are
-reconciled trade by trade, within each trading day, and only where one side
-is new in this import:
+reconciled trade by trade, within each calendar day, and only where one
+side is new in this import:
 
-- Each export's fills are cut into trades (flat to flat, never across a
-  trading day). The kinds rank: an order list (or another per-execution
-  export) over an operations report, over fills imported before the
-  journal recorded the kind.
+- Each export's fills are cut into trades the way the journal builds them:
+  flat to flat, a reversal (one order turning a short into a long) ending
+  one trade and opening the next, never across a day. The kinds rank: an
+  order list (or another per-execution export) over an operations report,
+  over fills imported before the journal recorded the kind.
 - The same trade in both: same direction, same quantities bought and sold,
-  and start and end within 90 seconds of each other (the report prints
-  minutes). The less detailed one goes: replaced in the journal, or left
-  out of this import.
+  same average prices (to the cent, or 0.002% of the price), and start and
+  end within 90 seconds of each other (the report prints minutes). Trades
+  pair one to one, the closest first, so a trade only one file has never
+  stands in for its neighbour. The less detailed one goes: replaced in the
+  journal, or left out of this import.
 - A trade caught open: an export taken mid-trade holds a trade that has
   not gone flat yet. When a later export has it closed (same direction,
   same start, quantities no larger), the open part goes, whichever kind it
   came from.
 - Trades that overlap in time but match neither way are both kept and
   reported as a conflict, so you can check the day; nothing is removed on
-  a guess.
+  a guess. A report trade counts as running until a minute after its
+  printed exit, since it prints minutes.
 - Trades only one file has are kept, so a midday order list and an
   evening report of the same day add up to the whole day.
 - Exports of the same kind always merge (two accounts, or a morning and an
   afternoon file). In an order list, rows of one order (`ClOrdID`) seen
-  again the same trading day are the same order updated (partially filled,
-  then complete) and count once; other exports' order numbers are not
-  used, since one order can fill in several executions.
-- A replaced trade's notes move to the trade replacing it, trade by trade
-  (a reversal's second trade included) when both start in the same
-  direction; any other note is reported, and kept in `notes.json`, so it
-  can be redone.
+  again the same day are the same order updated (partially filled, then
+  complete) and count once. A file is an order list when it has a status
+  column and an executed-quantity column (`Qtd Executada`, `Filled Qty`);
+  other exports' order numbers are not used, since one order can fill in
+  several executions.
+- A replaced trade's note moves to the trade it was paired with (a
+  reversal's second trade included) when both start in the same direction;
+  any other note is reported, and kept in `notes.json`, so it can be
+  redone.
+- In an operations report, an operation that re-enters in the minute the
+  previous one left prints its entry before that exit; its entry is read
+  as just after the exit, so the two stay two trades.
+
+### Undoing an import
+
+`edgestats journal sources` lists the files the journal's fills came from;
+`edgestats journal remove <file>` (its name, its hash, or the full source as
+listed) removes the fills that file brought. The dashboard's import report
+has a **Desfazer esta importação** button doing the same. Fills that file
+had replaced do not come back: import the other file again to get its
+trades back.
 
 Re-importing the same file adds nothing: a fill's id hashes its content and
 its position among identical fills. Import overlapping statements freely.
@@ -202,7 +220,10 @@ requests to `127.0.0.1`, so:
 - only a page of the same origin may read responses or write: a localhost
   name and the same port as the request (the dashboard, or the Vite dev
   server proxying to it), not another program on another localhost port;
-- writes take only `application/json`;
+- writes take only `application/json`, and only from this computer: the
+  connection's own address must be a loopback one (`127.0.0.1`, `::1`),
+  whatever the Host or Origin headers say. Serving your network shows the
+  journal to other devices; importing and editing stay on this computer;
 - bodies are capped before they are read: 1 MB, except a statement upload
   (20 MB of text) and a bars upload (up to 20 files of 20 MB, about 85 MB
   per upload);

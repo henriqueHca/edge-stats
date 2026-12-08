@@ -12,10 +12,12 @@ import {
   checkReportedMultipliers,
   decodeStatement,
   importJournalFills,
+  journalSources,
   loadJournal,
   NO_SETUP,
   parseFillsCsv,
   refreshTradeTagsFromJournal,
+  removeJournalSource,
   saveJournalSettings,
   saveTripNote,
   setupOf,
@@ -97,7 +99,7 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
     ].filter((x) => x !== "");
     console.log(
       (r.notesLost > 0 ? pc.yellow : pc.dim)(
-        `  ${r.symbol} ${r.date}: ${r.removed} fill(s) imported before (less precise, or a trade caught still open) gave way to ${r.added > 0 ? `${r.added} from this file covering the same trades` : "this file's"}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
+        `  ${r.symbol} ${r.date}: ${r.removed} fill(s) imported before (less precise, or a trade caught still open) gave way to ${r.added > 0 ? `${r.added} from this file covering the same trades` : "this file's trades"}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
       ),
     );
   }
@@ -111,7 +113,7 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
   for (const c of result.conflicts) {
     console.log(
       pc.yellow(
-        `  ${c.symbol} ${c.date}: ${c.trades} trade(s) of this file overlap in time a trade from another kind of export without matching it (side, quantity or times differ); both kept: check the day is not counted twice`,
+        `  ${c.symbol} ${c.date}: ${c.trades} trade(s) of this file overlap in time a trade from another kind of export without matching it (side, quantity, prices or times differ); both kept: check the day is not counted twice (\`edgestats journal remove\` undoes an import)`,
       ),
     );
   }
@@ -158,6 +160,34 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
 }
 
 /** Signed money, padded to `width` before colouring so columns line up with or without colour. */
+/** The files the journal's fills came from, newest first. */
+export function runJournalSources(ctx: CliContext): void {
+  const list = journalSources(ctx.dataDir);
+  if (list.length === 0) {
+    console.log(pc.dim("no fills imported yet"));
+    return;
+  }
+  for (const s of list) {
+    console.log(
+      `${s.source}  ${pc.dim(`${s.fills} fill(s) · ${s.symbols.join(", ")} · ${s.from.slice(0, 10)} → ${s.to.slice(0, 10)}`)}`,
+    );
+  }
+}
+
+/** Undo an import: remove the fills one file brought. */
+export async function runJournalRemove(ctx: CliContext, which: string): Promise<void> {
+  const r = removeJournalSource(ctx.dataDir, which);
+  await refreshTradeTagsFromJournal(ctx.store, ctx.config);
+  console.log(
+    `${pc.bold("journal remove")}  ${r.removed} fill(s) of ${r.source} removed · ${r.total} left`,
+  );
+  console.log(
+    pc.dim(
+      "  fills this file had replaced are not restored: import the other file again to get its trades back",
+    ),
+  );
+}
+
 function money(x: number | null, width = 0): string {
   if (x === null) return "—".padStart(width);
   const s = x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });

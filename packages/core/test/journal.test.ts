@@ -16,11 +16,14 @@ import {
   groupSummaries,
   importJournalFills,
   journalSymbol,
+  keepAroundTrade,
   loadJournal,
   parseFillsCsv,
   parseNumber,
   parseSide,
   parseTimestamp,
+  journalSources,
+  removeJournalSource,
   saveJournalSettings,
   saveTripNote,
   summarize,
@@ -28,6 +31,7 @@ import {
   withNotes,
   type JournalFill,
   type JournalSettings,
+  type JournalTrip,
   type TradeFill,
 } from "../src";
 
@@ -409,8 +413,15 @@ describe("Profit operations report (anonymized real export)", () => {
       settings,
     );
     expect(trips).toHaveLength(10);
+    // An entry printed in the minute its predecessor left moves to just after that exit.
+    const inMinute = (at: string, printed: string): boolean => {
+      const d = Date.parse(at) - Date.parse(printed);
+      return d >= 0 && d < 60_000;
+    };
     for (const r of parsed.reported) {
-      const t = trips.find((x) => x.entryAt === r.entryAt && x.rawSymbols.includes(r.symbol));
+      const t = trips.find(
+        (x) => inMinute(x.entryAt, r.entryAt) && x.rawSymbols.includes(r.symbol),
+      );
       expect(t, `${r.symbol} ${r.entryAt}`).toBeDefined();
       expect(t?.exitAt).toBe(r.exitAt);
       expect(t?.grossPnl).toBeCloseTo(r.result, 1);
@@ -790,5 +801,234 @@ describe("order ids outside an order list", () => {
     const r = importJournalFills(d, day("2025-12-04", 200), { layout: "fills" });
     expect(r).toMatchObject({ added: 2, updated: 0 });
     expect(loadJournal(d).fills).toHaveLength(4);
+  });
+});
+
+describe("matching trade by trade, the cases the review reproduced", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "edge-stats-match-"));
+  const shape = (d: string) =>
+    buildRoundTrips(loadJournal(d).fills, settings).map((t) => [t.direction, t.quantity]);
+
+  // 11:00 in São Paulo. The list has one scalp; the report has it and the
+  // next one, a minute later at other prices, which the list never saw.
+  const list = fills([
+    f("buy", 2, 100, "2025-12-03T14:00:10Z"),
+    f("sell", 2, 102, "2025-12-03T14:00:40Z"),
+  ]);
+  const report = fills([
+    f("buy", 2, 100, "2025-12-03T14:00:00Z"),
+    f("sell", 2, 102, "2025-12-03T14:00:30Z"),
+    f("buy", 2, 107, "2025-12-03T14:01:00Z"),
+    f("sell", 2, 101, "2025-12-03T14:01:20Z"),
+  ]);
+
+  it("never lets a trade one export lacks stand in for its neighbour", () => {
+    const a = dir();
+    importJournalFills(a, list, { layout: "fills" });
+    const r = importJournalFills(a, report, { layout: "round-trips" });
+    expect(r).toMatchObject({ added: 2, total: 4, replaced: [] });
+    expect(r.kept).toEqual([{ symbol: "WIN", date: "2025-12-03", skipped: 2 }]);
+    const pnl = buildRoundTrips(loadJournal(a).fills, settings).map((t) => t.grossPnl);
+    expect(pnl[0]).toBeCloseTo(0.8);
+    expect(pnl[1]).toBeCloseTo(-2.4);
+
+    const b = dir();
+    importJournalFills(b, report, { layout: "round-trips" });
+    saveTripNote(b, report[2]!.id, { setup: "Violinada" });
+    const r2 = importJournalFills(b, list, { layout: "fills" });
+    expect(r2.replaced).toEqual([
+      { symbol: "WIN", date: "2025-12-03", removed: 2, added: 2, notesMoved: 0, notesLost: 0 },
+    ]);
+    const j = loadJournal(b);
+    expect(j.fills).toHaveLength(4);
+    expect(j.notes[report[2]!.id]?.setup).toBe("Violinada");
+  });
+
+  it("moves each note to the trade it belongs to when two similar trades are close", () => {
+    const d = dir();
+    importJournalFills(d, report, { layout: "round-trips" });
+    saveTripNote(d, report[2]!.id, { setup: "Violinada" });
+    const both = fills([
+      f("buy", 2, 100, "2025-12-03T14:00:10Z"),
+      f("sell", 2, 102, "2025-12-03T14:00:40Z"),
+      f("buy", 2, 107, "2025-12-03T14:01:05Z"),
+      f("sell", 2, 101, "2025-12-03T14:01:25Z"),
+    ]);
+    const r = importJournalFills(d, both, { layout: "fills" });
+    expect(r.replaced[0]).toMatchObject({ removed: 4, added: 4, notesMoved: 1 });
+    const notes = loadJournal(d).notes;
+    expect(notes[both[2]!.id]?.setup).toBe("Violinada");
+    expect(notes[both[0]!.id]).toBeUndefined();
+  });
+
+  it("matches a reversal made with one order against the report's two operations", () => {
+    const orders = fills([
+      f("sell", 10, 1000, "2025-12-03T12:22:14Z"),
+      f("buy", 20, 990, "2025-12-03T12:24:40Z"),
+      f("sell", 10, 985, "2025-12-03T12:31:20Z"),
+    ]);
+    const ops = fills([
+      f("sell", 10, 1000, "2025-12-03T12:22:00Z"),
+      f("buy", 10, 990, "2025-12-03T12:24:00Z"),
+      f("buy", 10, 990, "2025-12-03T12:24:00.001Z"),
+      f("sell", 10, 985, "2025-12-03T12:31:00Z"),
+    ]);
+    const a = dir();
+    importJournalFills(a, orders, { layout: "fills" });
+    const r = importJournalFills(a, ops, { layout: "round-trips" });
+    expect(r).toMatchObject({ added: 0, total: 3, conflicts: [] });
+    expect(shape(a)).toEqual([
+      ["short", 10],
+      ["long", 10],
+    ]);
+
+    const b = dir();
+    importJournalFills(b, ops, { layout: "round-trips" });
+    saveTripNote(b, ops[2]!.id, { setup: "Virada" });
+    const r2 = importJournalFills(b, orders, { layout: "fills" });
+    expect(r2).toMatchObject({ added: 3, total: 3, conflicts: [] });
+    expect(r2.replaced[0]).toMatchObject({ removed: 4, notesMoved: 1 });
+    expect(shape(b)).toEqual([
+      ["short", 10],
+      ["long", 10],
+    ]);
+    // The reversal's second trade is named after the reversing fill.
+    expect(loadJournal(b).notes[`${orders[1]!.id}-r`]?.setup).toBe("Virada");
+  });
+
+  it("keeps a report's operations apart when one re-enters in the minute the last one left", () => {
+    const csv = [
+      "Ativo;Abertura;Fechamento;Tempo Operação;Qtd Compra;Qtd Venda;Lado;Preço Compra;Preço Venda",
+      "WINZ26;01/12/2026 10:00;01/12/2026 10:05;5min5s;1;1;C;128.000,00;128.050,00",
+      "WINZ26;01/12/2026 10:05;01/12/2026 10:09;3min50s;1;1;C;128.010,00;128.045,00",
+    ].join("\n");
+    const parsed = parseFillsCsv(csv, { timeZone: "America/Sao_Paulo" });
+    expect(parsed.layout).toBe("round-trips");
+    const ops = fills(parsed.fills);
+    const orders = fills([
+      f("buy", 1, 128000, "2026-12-01T13:00:05Z", "WINZ26"),
+      f("sell", 1, 128050, "2026-12-01T13:05:04Z", "WINZ26"),
+      f("buy", 1, 128010, "2026-12-01T13:05:40Z", "WINZ26"),
+      f("sell", 1, 128045, "2026-12-01T13:09:30Z", "WINZ26"),
+    ]);
+    const alone = dir();
+    importJournalFills(alone, ops, { layout: "round-trips" });
+    expect(shape(alone)).toEqual([
+      ["long", 1],
+      ["long", 1],
+    ]);
+    // The same file again adds nothing: the moved entry keeps its id.
+    expect(
+      importJournalFills(
+        alone,
+        fills(parseFillsCsv(csv, { timeZone: "America/Sao_Paulo" }).fills),
+        {
+          layout: "round-trips",
+        },
+      ),
+    ).toMatchObject({ added: 0, duplicates: 4 });
+
+    for (const [first, second] of [
+      [ops, orders],
+      [orders, ops],
+    ] as const) {
+      const d = dir();
+      importJournalFills(d, first, { layout: first === ops ? "round-trips" : "fills" });
+      const r = importJournalFills(d, second, { layout: second === ops ? "round-trips" : "fills" });
+      expect(r.conflicts).toEqual([]);
+      expect(loadJournal(d).fills).toHaveLength(4);
+      expect(shape(d)).toEqual([
+        ["long", 1],
+        ["long", 1],
+      ]);
+    }
+  });
+
+  it("reads the order id of an order list in English", () => {
+    const csv = [
+      "Order ID;Symbol;Side;Status;Filled Qty;Price;Time",
+      "555;WINZ26;Buy;Filled;2;128000;01/12/2026 10:00:01",
+    ].join("\n");
+    const parsed = parseFillsCsv(csv, { timeZone: "America/Sao_Paulo" });
+    expect(parsed.fills[0]?.orderId).toBe("555");
+  });
+
+  it("updates a partial order even when the next day reused its number", () => {
+    const d = dir();
+    const order = (id: string, side: "buy" | "sell", qty: number, price: number, at: string) => ({
+      ...f(side, qty, price, at),
+      orderId: id,
+    });
+    importJournalFills(d, fills([order("15", "buy", 1, 100, "2025-12-01T13:00:00Z")]), {
+      layout: "fills",
+    });
+    importJournalFills(
+      d,
+      fills([
+        order("15", "buy", 1, 200, "2025-12-02T13:00:00Z"),
+        order("16", "sell", 1, 210, "2025-12-02T13:10:00Z"),
+      ]),
+      { layout: "fills" },
+    );
+    const r = importJournalFills(
+      d,
+      fills([
+        order("15", "buy", 2, 100, "2025-12-01T13:00:30Z"),
+        order("17", "sell", 2, 105, "2025-12-01T13:20:00Z"),
+      ]),
+      { layout: "fills" },
+    );
+    expect(r).toMatchObject({ added: 1, updated: 1 });
+    expect(shape(d)).toEqual([
+      ["long", 2],
+      ["long", 1],
+    ]);
+  });
+
+  it("does not trip on a fill whose time cannot be read", () => {
+    const d = dir();
+    importJournalFills(d, fills([f("buy", 1, 100, "not a time")]), { layout: "fills" });
+    expect(() =>
+      importJournalFills(d, fills([f("buy", 1, 100, "2025-12-03T13:00:00Z")]), {
+        layout: "round-trips",
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe("the bars kept around a trade", () => {
+  it("keeps the trade when it falls in the last bar", () => {
+    const rows = Array.from({ length: 3780 }, (_, i) => ({ ts: i * 60_000 }));
+    const last = 3779 * 60_000;
+    const trip = { entryTs: last + 10_000, exitTs: last + 40_000 } as JournalTrip;
+    const kept = keepAroundTrade(rows, trip);
+    expect(kept.at(-1)?.ts).toBe(last);
+  });
+});
+
+describe("undoing an import", () => {
+  it("lists the files and removes the fills one of them brought", () => {
+    const d = mkdtempSync(join(tmpdir(), "edge-stats-undo-"));
+    const one = toJournalFills([f("buy", 1, 100, "2025-12-03T13:00:00Z")], {
+      source: "ordens.csv (aaa111)",
+      storeSymbols: [],
+    });
+    const two = toJournalFills(
+      [f("sell", 1, 101, "2025-12-03T14:00:00Z"), f("buy", 1, 99, "2025-12-04T14:00:00Z")],
+      { source: "operacoes.csv (bbb222)", storeSymbols: [] },
+    );
+    importJournalFills(d, one, { layout: "fills" });
+    importJournalFills(d, two, { layout: "fills" });
+    expect(journalSources(d).map((x) => [x.source, x.fills])).toEqual([
+      ["operacoes.csv (bbb222)", 2],
+      ["ordens.csv (aaa111)", 1],
+    ]);
+    expect(() => removeJournalSource(d, "nada.csv")).toThrow(/no imported file/);
+    expect(removeJournalSource(d, "bbb222")).toEqual({
+      source: "operacoes.csv (bbb222)",
+      removed: 2,
+      total: 1,
+    });
+    expect(removeJournalSource(d, "ordens.csv")).toMatchObject({ removed: 1, total: 0 });
   });
 });

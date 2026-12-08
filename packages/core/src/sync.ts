@@ -33,6 +33,29 @@ export interface SyncSummary {
   derived: { symbol: string; sessionKey: string; sessions: number }[];
 }
 
+/**
+ * Some symbols failed to sync; the others synced and their features were
+ * derived. `summary` holds what did sync.
+ */
+export class SyncFailedError extends Error {
+  constructor(
+    readonly failures: { symbol: string; error: unknown }[],
+    readonly summary: SyncSummary,
+  ) {
+    super(
+      failures
+        .map((f) => `${f.symbol}: ${f.error instanceof Error ? f.error.message : String(f.error)}`)
+        .join("\n"),
+    );
+    this.name = "SyncFailedError";
+  }
+}
+
+/**
+ * Sync the configured symbols (or `opts.symbols`), then the events and the
+ * derived features. A symbol that fails does not stop the others: they
+ * sync and derive, and a SyncFailedError then names what failed.
+ */
 export async function syncSymbols(
   store: Store,
   config: EdgeStatsConfig,
@@ -44,19 +67,28 @@ export async function syncSymbols(
   const targets = config.symbols.filter((s) => !opts.symbols || opts.symbols.includes(s.symbol));
 
   const summaries: SymbolSyncSummary[] = [];
+  const failures: { symbol: string; error: unknown }[] = [];
   for (const symbol of targets) {
-    summaries.push(await syncOne(store, symbol, resolver, untilMs, opts.full === true, log));
+    try {
+      summaries.push(await syncOne(store, symbol, resolver, untilMs, opts.full === true, log));
+    } catch (error) {
+      failures.push({ symbol: symbol.symbol, error });
+      log(`${symbol.symbol}: sync failed`);
+    }
   }
+  const failed = new Set(failures.map((f) => f.symbol));
 
   const events = await syncEventsIntoStore(store);
   const { calendarVersionInfo } = await import("./calendar");
   await store.setMeta("calendar_version", calendarVersionInfo(store.dataDir).hash);
 
   const derived = await deriveFeatures(store, config, resolver, {
-    symbols: targets.map((s) => s.symbol),
+    symbols: targets.map((s) => s.symbol).filter((s) => !failed.has(s)),
     log,
   });
-  return { symbols: summaries, events, derived };
+  const summary = { symbols: summaries, events, derived };
+  if (failures.length > 0) throw new SyncFailedError(failures, summary);
+  return summary;
 }
 
 async function syncOne(
