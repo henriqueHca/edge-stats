@@ -90,6 +90,16 @@ const journalImportSchema = z.object({
   monthFirst: z.boolean().optional(),
 });
 
+const tripBarsQuerySchema = z
+  .object({
+    tf: z
+      .string()
+      .regex(/^([1-9]\d{0,2})m$/, "tf wants minutes, e.g. 1m, 5m, 15m, 60m")
+      .optional(),
+    window: z.enum(["trade", "day", "week"]).optional(),
+  })
+  .strict();
+
 const barsImportSchema = z.object({
   files: z
     .array(
@@ -229,7 +239,8 @@ export function buildApp(ctx: CliContext): Hono {
     return c.json(await buildJournalView(ctx.dataDir, ctx.config, ctx.store, opts));
   });
   app.get("/api/journal/trips/:id/bars", async (c) => {
-    const result = await getTripBars(ctx.dataDir, ctx.config, ctx.store, c.req.param("id"));
+    const q = tripBarsQuerySchema.parse(c.req.query());
+    const result = await getTripBars(ctx.dataDir, ctx.config, ctx.store, c.req.param("id"), q);
     if (result === null) return c.json({ error: "no trade with this id" }, 404);
     return c.json(result);
   });

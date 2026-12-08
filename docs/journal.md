@@ -117,6 +117,14 @@ history of the mini index read as one symbol. `--map FROM=TO` overrides it.
   the import reports how many trades the bars cover and which days are
   missing. With 1- and 5-minute bars both imported, each trade is measured
   on the finest size that covers it, and the trade shows which one.
+- The trade chart switches between 1, 5, 15, 30 and 60 minutes (and any
+  other imported size) and between three windows: the trade with 40 bars
+  either side, the whole session, and the week before it. A size that was
+  not imported is built from finer imported bars (1m → 15m), bucket by
+  bucket, with imported bars preferred where both exist; a size with no
+  bars at all for the trade is disabled. The x axis counts bars, not clock
+  time, so nights and weekends take no room. `[` and `]` step through the
+  sizes, and the last choice is remembered in the browser.
 - A planned stop in points on a trade's note gives its result in **R**.
 
 ## Statistics
@@ -145,7 +153,8 @@ edgestats query "eventOccurs('TRADED_WIN') WHERE eventDay('TRADED') AND gapDir =
 
 `edgestats serve` exposes `GET /api/journal` (filters `from`, `to`,
 `symbol`, `setup`, `direction`, `tag`, grouping `by`),
-`GET /api/journal/trips/:id/bars`, `PUT /api/journal/trips/:id/note`,
-`PUT /api/journal/settings` and `POST /api/journal/import`. The writes only
+`GET /api/journal/trips/:id/bars` (`tf=1m|5m|15m|…`, `window=trade|day|week`),
+`PUT /api/journal/trips/:id/note`, `PUT /api/journal/settings`,
+`POST /api/journal/import` and `POST /api/bars/import` (Profit chart exports). The writes only
 accept `application/json`, from a localhost page, addressed to a local host
 name, so another website open in your browser cannot write to your journal.

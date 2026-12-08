@@ -8,6 +8,16 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- Journal trade chart: switch the bar size (1, 5, 15, 30, 60 minutes and any
+  imported size) and the window (around the trade, the whole session, the
+  week), with `[` / `]` to step through sizes; the choice is remembered per
+  browser. Sizes not imported are built from finer imported bars, bucket by
+  bucket with imported bars preferred; sizes with no bars for a trade are
+  disabled, and an unavailable remembered size falls back to the nearest.
+  The chart has a bar-index axis (no gaps for nights), day separators,
+  volume, a hover readout of each bar, and dotted MAE/MFE and planned-stop
+  levels. `GET /api/journal/trips/:id/bars?tf=&window=`.
+
 - Profit bars in 5 minutes (or any intraday size) alongside 1 minute: each
   size is stored as its own series, and the journal draws and measures each
   trade on the finest size covering it (trips carry `excursionTf`). Bar

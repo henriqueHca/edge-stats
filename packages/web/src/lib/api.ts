@@ -217,8 +217,20 @@ export const api = {
     const qs = params.toString();
     return get<JournalView>(`/api/journal${qs ? `?${qs}` : ""}`, signal);
   },
-  journalTripBars: (id: string, signal?: AbortSignal) =>
-    get<TripBarsResult>(`/api/journal/trips/${encodeURIComponent(id)}/bars`, signal),
+  journalTripBars: (
+    id: string,
+    opts: { tf?: string; window?: "trade" | "day" | "week" } = {},
+    signal?: AbortSignal,
+  ) => {
+    const q = new URLSearchParams();
+    if (opts.tf) q.set("tf", opts.tf);
+    if (opts.window) q.set("window", opts.window);
+    const qs = q.toString();
+    return get<TripBarsResult>(
+      `/api/journal/trips/${encodeURIComponent(id)}/bars${qs ? `?${qs}` : ""}`,
+      signal,
+    );
+  },
   saveTripNote: (id: string, note: TripNote) =>
     put<{ note: TripNote | null }>(`/api/journal/trips/${encodeURIComponent(id)}/note`, note),
   saveJournalSettings: (patch: Partial<JournalSettings>) =>

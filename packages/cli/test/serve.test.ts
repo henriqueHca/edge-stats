@@ -251,8 +251,9 @@ describe("trade journal API", () => {
 
     const bars = await getJson<TripBarsResult>(`/api/journal/trips/${trip.id}/bars`);
     expect(bars.status).toBe(200);
-    // 30 minutes before a fill at hh:mm:30 → the first whole bar is 29 minutes before the entry bar.
-    expect(bars.body.bars[0]!.ts).toBe(Number(entry.ts) - 29 * 60_000);
+    // 40 bars (40 minutes) before a fill at hh:mm:30 → the first whole bar is 39 minutes before the entry bar.
+    expect(bars.body.bars[0]!.ts).toBe(Number(entry.ts) - 39 * 60_000);
+    expect(bars.body).toMatchObject({ tf: "1m", source: "stored", window: "trade" });
     expect(bars.body.bars.length).toBeGreaterThan(80);
 
     const noted = await send("PUT", `/api/journal/trips/${trip.id}/note`, {

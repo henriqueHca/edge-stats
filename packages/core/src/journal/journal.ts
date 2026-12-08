@@ -463,80 +463,252 @@ export interface TripBar {
   high: number;
   low: number;
   close: number;
+  volume: number;
 }
+
+/** A bar size the trade chart can switch to, and where its bars come from. */
+export interface TripTimeframe {
+  tf: string;
+  /** "stored": imported at this size; "aggregated": built from a finer stored size; "none": no bars cover the trade. */
+  source: "stored" | "aggregated" | "none";
+  /** The stored size an aggregated option is built from. */
+  from: string | null;
+}
+
+/** How much of the market around the trade to show. */
+export type TripWindow = "trade" | "day" | "week";
 
 export interface TripBarsResult {
   trip: JournalTrip;
   tf: string;
+  /** The size asked for, when it could not be shown and `tf` is the nearest available one. */
+  requestedTf: string | null;
+  /** Where the bars shown come from: imported at this size, built from finer sizes, or both (bucket by bucket, imported wins). */
+  source: "stored" | "aggregated" | "mixed" | "none";
+  /** The finer imported sizes some of the bars were built from, finest first. */
+  aggregatedFrom: string[];
+  /** Every size the chart can switch to for this trade, finest first. */
+  timeframes: TripTimeframe[];
+  window: TripWindow;
+  /** The requested span, UTC ms. */
+  fromTs: number;
+  toTs: number;
+  /** True when the span held more bars than are sent (the latest are dropped). */
+  truncated: boolean;
   tz: string;
   bars: TripBar[];
   /** Why there are no bars, when there are none. */
   note: string | null;
 }
 
-const TRIP_PAD_MS = 30 * 60_000;
-const TRIP_MAX_BARS = 1_500;
+export interface TripBarsOptions {
+  /** Bar size to show (1m, 5m, 15m, 30m, 60m, …); default the finest covering the trade. */
+  tf?: string;
+  window?: TripWindow;
+}
 
-/** The trade plus the bars around it (30 minutes either side) for the trade chart. */
+/** Sizes the chart always offers; stored sizes outside this list are added. */
+export const CHART_TIMEFRAMES = ["1m", "5m", "15m", "30m", "60m"] as const;
+const TRIP_MAX_BARS = 3_000;
+/** "trade" window: this many bars either side of the trade, at least 30 minutes. */
+const TRIP_PAD_BARS = 40;
+
+function tripSpan(
+  trip: JournalTrip,
+  tfMs: number,
+  window: TripWindow,
+  tz: string,
+): { from: number; to: number } {
+  const exit = trip.exitTs ?? trip.entryTs;
+  if (window === "trade") {
+    const pad = Math.max(30 * 60_000, TRIP_PAD_BARS * tfMs);
+    return { from: trip.entryTs - pad, to: exit + pad };
+  }
+  const start = DateTime.fromMillis(trip.entryTs, { zone: tz }).startOf("day");
+  const end = DateTime.fromMillis(exit, { zone: tz }).endOf("day");
+  return {
+    from: (window === "week" ? start.minus({ days: 6 }) : start).toMillis(),
+    to: end.toMillis(),
+  };
+}
+
+/**
+ * The trade plus the market around it, for the trade chart, at any bar
+ * size: a size imported as such is read directly; a coarser one is built
+ * from the finest imported size that divides it (1m → 15m), so 15 and 60
+ * minutes work with only 1-minute exports. Only bars of the contract the
+ * trade was executed in are used. `timeframes` lists what the chart can
+ * switch to for this trade.
+ */
 export async function getTripBars(
   dataDir: string,
   config: EdgeStatsConfig,
   store: Store,
   tripId: string,
+  opts: TripBarsOptions = {},
 ): Promise<TripBarsResult | null> {
   const view = await buildJournalView(dataDir, config, store);
   const trip = view.trips.find((t) => t.id === tripId);
   if (!trip) return null;
-  const cfg = config.symbols.find((s) => s.symbol === trip.symbol);
-  if (!cfg) {
+  const tz = view.settings.timeZone;
+  const window = opts.window ?? "trade";
+  const empty = (note: string, tf = opts.tf ?? "1m"): TripBarsResult => {
+    const span = tripSpan(trip, tfMillis(tf), window, tz);
     return {
       trip,
-      tf: "1m",
-      tz: view.settings.timeZone,
+      tf,
+      requestedTf: null,
+      source: "none",
+      aggregatedFrom: [],
+      timeframes: [],
+      window,
+      fromTs: span.from,
+      toTs: span.to,
+      truncated: false,
+      tz,
       bars: [],
-      note: `${trip.symbol} is not a configured symbol, so there are no bars to draw. Add it to edge-stats.config.json and sync its bars.`,
+      note,
     };
+  };
+  const cfg = config.symbols.find((s) => s.symbol === trip.symbol);
+  if (!cfg) {
+    return empty(
+      `${trip.symbol} is not a configured symbol, so there are no bars to draw. Import its bars (edgestats bars import) or add it to edge-stats.config.json.`,
+    );
   }
-  const from = trip.entryTs - TRIP_PAD_MS;
-  const to = (trip.exitTs ?? trip.entryTs) + TRIP_PAD_MS;
-  const years = [new Date(from).getUTCFullYear(), new Date(to).getUTCFullYear()];
+
+  // Which stored sizes have bars during the trade itself.
   const holdFrom = trip.entryTs;
   const holdTo = trip.exitTs ?? trip.entryTs;
-  // The finest bar size with bars during the trade itself.
-  let bars: TripBar[] = [];
-  let tf = cfg.tf;
+  const holdYears = [new Date(holdFrom).getUTCFullYear(), new Date(holdTo).getUTCFullYear()];
+  const covering: string[] = [];
   for (const size of store.barTimeframes(cfg.symbol)) {
-    const globs = store.barPartitionGlobs(cfg.symbol, size, years);
+    const globs = store.barPartitionGlobs(cfg.symbol, size, holdYears);
     if (globs.length === 0) continue;
-    const sizeMs = tfMillis(size);
-    const rows = await store.all(`
-      SELECT ts, open, high, low, close
+    const row = await store.one(`
+      SELECT count(*) AS n
       FROM read_parquet([${globs.map((g) => sqlPath(g)).join(", ")}], union_by_name = true)
-      WHERE ts >= ${sqlNum(from)} AND ts <= ${sqlNum(to)} ${contractFilter(trip)}
-      ORDER BY ts LIMIT ${TRIP_MAX_BARS}
+      WHERE ts > ${sqlNum(holdFrom - tfMillis(size))} AND ts <= ${sqlNum(holdTo)} ${contractFilter(trip)}
     `);
-    const found = rows.map((r) => ({
-      ts: asNum(r.ts) ?? 0,
-      open: asNum(r.open) ?? 0,
-      high: asNum(r.high) ?? 0,
-      low: asNum(r.low) ?? 0,
-      close: asNum(r.close) ?? 0,
-    }));
-    if (found.some((b) => b.ts > holdFrom - sizeMs && b.ts <= holdTo)) {
-      bars = found;
-      tf = size;
-      break;
-    }
+    if ((asNum(row?.n) ?? 0) > 0) covering.push(size);
   }
+
+  const sizes = [...new Set([...covering, ...CHART_TIMEFRAMES])].sort(
+    (a, b) => tfMillis(a) - tfMillis(b),
+  );
+  const timeframes: TripTimeframe[] = sizes.map((tf) => {
+    if (covering.includes(tf)) return { tf, source: "stored", from: null };
+    const base = covering.find(
+      (s) => tfMillis(s) < tfMillis(tf) && tfMillis(tf) % tfMillis(s) === 0,
+    );
+    return base ? { tf, source: "aggregated", from: base } : { tf, source: "none", from: null };
+  });
+
+  // An unavailable size falls back to the nearest available one (a saved
+  // preference of 15m still draws a trade that only has 1m and 5m nearby).
+  let wanted = opts.tf ?? covering[0];
+  let requestedTf: string | null = null;
+  const usable = timeframes.filter((t) => t.source !== "none");
+  if (wanted !== undefined && !usable.some((t) => t.tf === wanted) && usable.length > 0) {
+    const target = Math.log(tfMillis(wanted));
+    const nearest = [...usable].sort(
+      (a, b) =>
+        Math.abs(Math.log(tfMillis(a.tf)) - target) - Math.abs(Math.log(tfMillis(b.tf)) - target) ||
+        tfMillis(a.tf) - tfMillis(b.tf),
+    )[0];
+    requestedTf = wanted;
+    wanted = nearest?.tf;
+  }
+  const choice = timeframes.find((t) => t.tf === wanted);
+  if (wanted === undefined || choice === undefined || choice.source === "none") {
+    const contracts = tradedContracts(trip);
+    const result = empty(
+      wanted === undefined || covering.length === 0
+        ? `No ${cfg.symbol} bars${contracts.length > 0 ? ` of ${contracts.join("/")}` : ""} in the store around this trade. Import or sync bars covering ${trip.tradeDate}.`
+        : `No ${wanted} bars cover this trade, and no finer imported size divides it.`,
+      wanted ?? "1m",
+    );
+    return { ...result, timeframes };
+  }
+
+  const tf = choice.tf;
+  const tfMs = tfMillis(tf);
+  const span = tripSpan(trip, tfMs, window, tz);
+  const years: number[] = [];
+  for (
+    let y = new Date(span.from).getUTCFullYear();
+    y <= new Date(span.to).getUTCFullYear();
+    y += 1
+  ) {
+    years.push(y);
+  }
+  // Bars at this size as imported, plus the same size built from the finest
+  // imported size that divides it, bucket by bucket (imported wins): a week
+  // window can mix days exported in 5m with days only exported in 1m.
+  const stored = store.barTimeframes(cfg.symbol);
+  // Every finer imported size that divides this one, finest first.
+  const bases = stored.filter((s) => tfMillis(s) < tfMs && tfMs % tfMillis(s) === 0);
+  const where = `ts >= ${sqlNum(span.from)} AND ts <= ${sqlNum(span.to)} ${contractFilter(trip)}`;
+  const read = (size: string) =>
+    `read_parquet([${store
+      .barPartitionGlobs(cfg.symbol, size, years)
+      .map((g) => sqlPath(g))
+      .join(", ")}], union_by_name = true)`;
+  const parts: string[] = [];
+  if (stored.includes(tf) && store.barPartitionGlobs(cfg.symbol, tf, years).length > 0) {
+    parts.push(
+      `SELECT ts, open, high, low, close, volume, 0 AS pri FROM ${read(tf)} WHERE ${where}`,
+    );
+  }
+  bases.forEach((base, k) => {
+    if (store.barPartitionGlobs(cfg.symbol, base, years).length === 0) return;
+    parts.push(`SELECT (ts // ${tfMs}) * ${tfMs} AS ts,
+                arg_min(open, ts) AS open, max(high) AS high, min(low) AS low,
+                arg_max(close, ts) AS close, sum(volume) AS volume, ${k + 1} AS pri
+         FROM ${read(base)} WHERE ${where} GROUP BY 1`);
+  });
+  const rows =
+    parts.length === 0
+      ? []
+      : await store.all(`
+          SELECT ts, arg_min(open, pri) AS open, arg_min(high, pri) AS high,
+                 arg_min(low, pri) AS low, arg_min(close, pri) AS close,
+                 arg_min(volume, pri) AS volume, min(pri) AS pri
+          FROM (${parts.join(" UNION ALL ")})
+          GROUP BY ts ORDER BY ts LIMIT ${TRIP_MAX_BARS + 1}`);
+  const kept = rows.slice(0, TRIP_MAX_BARS);
+  const bars = kept.map((r) => ({
+    ts: asNum(r.ts) ?? 0,
+    open: asNum(r.open) ?? 0,
+    high: asNum(r.high) ?? 0,
+    low: asNum(r.low) ?? 0,
+    close: asNum(r.close) ?? 0,
+    volume: asNum(r.volume) ?? 0,
+  }));
+  const fromStored = kept.filter((r) => asNum(r.pri) === 0).length;
+  const usedBases = bases.filter((_, k) => kept.some((r) => asNum(r.pri) === k + 1));
+  const source: TripBarsResult["source"] =
+    bars.length === 0
+      ? "none"
+      : fromStored === bars.length
+        ? "stored"
+        : fromStored === 0
+          ? "aggregated"
+          : "mixed";
   return {
     trip,
     tf,
-    tz: view.settings.timeZone,
+    requestedTf,
+    source,
+    aggregatedFrom: usedBases,
+    timeframes,
+    window,
+    fromTs: span.from,
+    toTs: span.to,
+    truncated: rows.length > TRIP_MAX_BARS,
+    tz,
     bars,
-    note:
-      bars.length === 0
-        ? `No ${cfg.symbol} bars${tradedContracts(trip).length > 0 ? ` of ${tradedContracts(trip).join("/")}` : ""} in the store around this trade. Import or sync bars covering ${trip.tradeDate}.`
-        : null,
+    note: bars.length === 0 ? `No ${tf} bars in this window.` : null,
   };
 }
 

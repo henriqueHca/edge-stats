@@ -17,6 +17,7 @@ import type {
   JournalSettings,
   JournalSummary,
   JournalTrip,
+  TripBarsResult,
   TripNote,
 } from "../lib/api";
 import { api } from "../lib/api";
@@ -30,6 +31,7 @@ import {
   fmtMoney,
   fmtPrice,
   moneyTone,
+  tfLabel,
 } from "../components/journal-charts";
 import {
   Badge,
@@ -143,13 +145,6 @@ function ImportButton({ onDone }: { onDone: (r: JournalImportResult) => void }) 
       {error ? <ErrorNote error={error} compact /> : null}
     </div>
   );
-}
-
-/** 1m → "1 min", 5m → "5 min", 1h → "1 h". */
-function tfLabel(tf: string): string {
-  const m = /^(\d+)(m|h|d)$/.exec(tf);
-  if (!m) return tf;
-  return `${m[1]} ${m[2] === "m" ? "min" : m[2] === "h" ? "h" : "dia"}`;
 }
 
 function toBase64(buf: ArrayBuffer): string {
@@ -639,6 +634,146 @@ function TripEditor({
   );
 }
 
+type ChartWindow = "trade" | "day" | "week";
+
+const TF_PREF = "edgestats.journal.chartTf";
+const WINDOW_PREF = "edgestats.journal.chartWindow";
+
+/** Per-viewer chart preferences; storage can be missing or blocked. */
+function readPref(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writePref(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // preference only
+  }
+}
+
+const WINDOW_LABELS: Record<ChartWindow, string> = {
+  trade: "Trade",
+  day: "Dia",
+  week: "Semana",
+};
+
+/**
+ * Bar size and window for the trade chart. A size imported as such is
+ * plain; one built from finer candles says so; one with no candles for
+ * this trade is disabled with the reason. `[` and `]` step through the
+ * sizes that have candles.
+ */
+function ChartToolbar({
+  data,
+  tf,
+  chartWindow,
+  onTf,
+  onWindow,
+}: {
+  data: TripBarsResult | null;
+  tf: string | null;
+  chartWindow: ChartWindow;
+  onTf: (tf: string) => void;
+  onWindow: (w: ChartWindow) => void;
+}) {
+  const options = data?.timeframes ?? [];
+  const usable = options.filter((o) => o.source !== "none").map((o) => o.tf);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "[" && e.key !== "]") return;
+      const target = e.target as HTMLElement | null;
+      if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+      if (target?.isContentEditable) return;
+      if (usable.length === 0) return;
+      const at = tf ? usable.indexOf(tf) : -1;
+      const next = e.key === "]" ? Math.min(at + 1, usable.length - 1) : Math.max(at - 1, 0);
+      const pick = usable[at === -1 ? 0 : next];
+      if (pick && pick !== tf) {
+        e.preventDefault();
+        onTf(pick);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [usable.join(","), tf, onTf]);
+  if (options.length === 0) return null;
+  const segment = (active: boolean, disabled = false) =>
+    cn(
+      "rounded-md px-2.5 py-1 font-mono text-[11px] transition-colors",
+      active
+        ? "bg-foreground text-background"
+        : disabled
+          ? "cursor-not-allowed text-faint opacity-50"
+          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+    );
+  return (
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <div
+        className="inline-flex rounded-lg border border-border p-0.5"
+        role="radiogroup"
+        aria-label="tempo gráfico"
+      >
+        {options.map((o) => (
+          <button
+            key={o.tf}
+            type="button"
+            role="radio"
+            aria-checked={o.tf === tf}
+            disabled={o.source === "none"}
+            onClick={() => onTf(o.tf)}
+            className={segment(o.tf === tf, o.source === "none")}
+            title={
+              o.source === "stored"
+                ? `candles de ${tfLabel(o.tf)} importados`
+                : o.source === "aggregated"
+                  ? `montado a partir dos candles de ${tfLabel(o.from ?? "")}`
+                  : `sem candles de ${tfLabel(o.tf)} (nem menores) cobrindo este trade: exporte do Profit`
+            }
+          >
+            {tfLabel(o.tf).replace(" ", "")}
+            {o.source === "aggregated" ? "*" : ""}
+          </button>
+        ))}
+      </div>
+      <div
+        className="inline-flex rounded-lg border border-border p-0.5"
+        role="radiogroup"
+        aria-label="janela do gráfico"
+      >
+        {(Object.keys(WINDOW_LABELS) as ChartWindow[]).map((w) => (
+          <button
+            key={w}
+            type="button"
+            role="radio"
+            aria-checked={w === chartWindow}
+            onClick={() => onWindow(w)}
+            className={segment(w === chartWindow)}
+            title={
+              w === "trade"
+                ? "o trade com 40 candles de cada lado"
+                : w === "day"
+                  ? "o pregão inteiro do trade"
+                  : "o trade e os 6 dias anteriores"
+            }
+          >
+            {WINDOW_LABELS[w]}
+          </button>
+        ))}
+      </div>
+      {options.some((o) => o.source === "aggregated") ? (
+        <div className="w-full text-[11px] text-faint">
+          * montado a partir de candles menores importados
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function TripDetail({
   trip,
   settings,
@@ -650,8 +785,24 @@ function TripDetail({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const bars = useAsync((signal) => api.journalTripBars(trip.id, signal), [trip.id]);
+  const [tf, setTf] = useState<string | null>(() => readPref(TF_PREF));
+  const [chartWindow, setChartWindow] = useState<ChartWindow>(
+    () => (readPref(WINDOW_PREF) as ChartWindow | null) ?? "trade",
+  );
+  const bars = useAsync(
+    (signal) =>
+      api.journalTripBars(trip.id, { ...(tf ? { tf } : {}), window: chartWindow }, signal),
+    [trip.id, tf, chartWindow],
+  );
   const tz = settings.timeZone;
+  const pickTf = (next: string) => {
+    setTf(next);
+    writePref(TF_PREF, next);
+  };
+  const pickWindow = (next: ChartWindow) => {
+    setChartWindow(next);
+    writePref(WINDOW_PREF, next);
+  };
   return (
     <Panel className="mt-4">
       <PanelHeader
@@ -694,21 +845,54 @@ function TripDetail({
               : ""}
           </div>
           <div className="mt-4">
-            {bars.loading ? <Skeleton className="h-64 w-full" /> : null}
+            <ChartToolbar
+              data={bars.data}
+              tf={bars.data?.tf ?? tf}
+              chartWindow={chartWindow}
+              onTf={pickTf}
+              onWindow={pickWindow}
+            />
+            {bars.loading && bars.data === null ? <Skeleton className="h-64 w-full" /> : null}
             {bars.error ? <ErrorNote error={bars.error} compact /> : null}
             {bars.data && bars.data.bars.length > 0 ? (
-              <>
-                <TradeChart bars={bars.data.bars} trip={trip} tz={tz} tf={bars.data.tf} />
-                <div className="stat mt-1 font-mono text-[11px] text-faint">
-                  candles de {tfLabel(bars.data.tf)}
+              <div className={cn(bars.loading && "opacity-60 transition-opacity")}>
+                <TradeChart
+                  bars={bars.data.bars}
+                  trip={trip}
+                  tz={tz}
+                  tf={bars.data.tf}
+                  levels={{ stopPoints: trip.note?.stopPoints ?? null }}
+                />
+                <div className="stat mt-1 flex flex-wrap gap-x-3 font-mono text-[11px] text-faint">
+                  <span>
+                    {bars.data.bars.length.toLocaleString("pt-BR")} candles de{" "}
+                    {tfLabel(bars.data.tf)}
+                    {bars.data.aggregatedFrom.length > 0
+                      ? ` (${bars.data.source === "mixed" ? "parte " : ""}montados a partir de ${bars.data.aggregatedFrom.map(tfLabel).join(" e ")})`
+                      : ""}
+                  </span>
+                  {bars.data.requestedTf ? (
+                    <span className="text-warning">
+                      sem candles de {tfLabel(bars.data.requestedTf)} para este trade; mostrando{" "}
+                      {tfLabel(bars.data.tf)}
+                    </span>
+                  ) : null}
+                  {bars.data.truncated ? (
+                    <span className="text-warning">
+                      janela grande demais: mostrando os primeiros{" "}
+                      {bars.data.bars.length.toLocaleString("pt-BR")} candles; use um tempo gráfico
+                      maior
+                    </span>
+                  ) : null}
+                  <span>passe o mouse para ver cada candle · [ e ] trocam o tempo gráfico</span>
                 </div>
-              </>
+              </div>
             ) : null}
-            {bars.data?.note ? (
+            {bars.data && bars.data.bars.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
-                Sem gráfico: não há barras de {trip.rawSymbols.join("/")} em{" "}
-                {fmtDate(trip.tradeDate)}. No Profit, exporte o gráfico de 1 ou 5 minutos desse
-                contrato cobrindo esse dia e use <b>Importar barras (Profit)</b>.
+                Sem gráfico: não há candles de {trip.rawSymbols.join("/")} em{" "}
+                {fmtDate(trip.tradeDate)}. No Profit, exporte o gráfico desse contrato (1, 5, 15 ou
+                60 minutos) cobrindo esse dia e use <b>Importar barras (Profit)</b>.
               </div>
             ) : null}
           </div>
