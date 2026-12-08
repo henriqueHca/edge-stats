@@ -5,7 +5,7 @@
   every class list runs through cn(), shadcn-style.
 */
 import { useState } from "react";
-import type { ReactNode, SelectHTMLAttributes } from "react";
+import type { ReactNode, Ref, SelectHTMLAttributes } from "react";
 import { cva } from "class-variance-authority";
 import { Check, ChevronDown, CircleAlert, Copy, X } from "lucide-react";
 import { ApiError } from "../lib/api";
@@ -23,13 +23,16 @@ export function Panel({
   children,
   className = "",
   accent = "none",
+  ref,
 }: {
   children: ReactNode;
   className?: string;
   accent?: "none" | "prism";
+  ref?: Ref<HTMLElement>;
 }) {
   return (
     <section
+      ref={ref}
       className={cn("relative overflow-hidden rounded-xl border border-border bg-card", className)}
     >
       {accent === "prism" ? (
@@ -308,7 +311,16 @@ export function CopyButton({ text, caption }: { text: string; caption?: string }
 }
 
 /** Error panel: the message plus the engine's hint, when it sent one. */
-export function ErrorNote({ error, compact = false }: { error: Error; compact?: boolean }) {
+export function ErrorNote({
+  error,
+  compact = false,
+  translate,
+}: {
+  error: Error;
+  compact?: boolean;
+  /** Rewrites the message for a page in another language (the journal is Portuguese). */
+  translate?: (message: string) => string;
+}) {
   const hint = error instanceof ApiError ? error.hint : null;
   return (
     <div
@@ -320,7 +332,7 @@ export function ErrorNote({ error, compact = false }: { error: Error; compact?: 
     >
       <div className="flex items-start gap-2 font-medium text-destructive">
         <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        <span>{error.message}</span>
+        <span>{translate ? translate(error.message) : error.message}</span>
       </div>
       {hint ? <div className="mt-1.5 pl-5.5 text-muted-foreground">hint: {hint}</div> : null}
     </div>

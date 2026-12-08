@@ -281,3 +281,62 @@ describe("POST /api/bars/import", () => {
     expect((await chart(z.id, "?window=year")).status).toBe(400);
   });
 });
+
+describe("exports that are not what they claim", () => {
+  it("refuses an asset code that is not one, before it can name a symbol or a folder", async () => {
+    const before = readFileSync(ctx.configPath, "utf8");
+    for (const code of ["../../..", "../../../..", "Q/../../ZZ", "AB,CD", "W N"]) {
+      const csv = `${code};01/12/2026;10:00:00;1,00;1,00;1,00;1,00;0;1\n`;
+      const res = await post<BarsImportResult & { error: string }>("/api/bars/import", {
+        files: [{ name: "evil.csv", base64: Buffer.from(csv).toString("base64") }],
+      });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/not an asset code/);
+    }
+    // nothing changed: config, journal and bars are all still there
+    expect(readFileSync(ctx.configPath, "utf8")).toBe(before);
+    const view = (await (await buildApp(ctx).request("/api/journal")).json()) as JournalView;
+    expect(view.trips.length).toBeGreaterThan(0);
+    expect(ctx.store.barTimeframes("WIN")).toContain("1m");
+  });
+});
+
+describe("a roll week", () => {
+  it("keeps every contract whole, so a trade is drawn over its own contract", async () => {
+    // WINV26 out-trades WINZ26 on 01/12 (three times the contracts), so the
+    // rolled WIN series takes WINV26 that day.
+    const z = parseProfitBars(readFileSync(fixture, "latin1")).bars;
+    const lines = [...z]
+      .reverse()
+      .map((b) => {
+        const local = new Date(b.ts - 3 * 3_600_000).toISOString();
+        const hhmm = local.slice(11, 19);
+        const p = (x: number) => (x - 1500).toFixed(2).replace(".", ",");
+        return `WINV26;01/12/2026;${hhmm};${p(b.open)};${p(b.high)};${p(b.low)};${p(b.close)};0;${b.volume * 3}`;
+      })
+      .join("\n");
+    const res = await post<BarsImportResult>("/api/bars/import", {
+      files: [{ name: "WINV26.csv", base64: Buffer.from(lines).toString("base64") }],
+    });
+    expect(res.status).toBe(200);
+    const rolled = await ctx.store.one(
+      `SELECT count(*) AS n FROM bars WHERE symbol = 'WIN' AND tf = '1m' AND contract = 'WINV26'`,
+    );
+    expect(Number(rolled?.n)).toBe(37);
+
+    const view = (await (await buildApp(ctx).request("/api/journal")).json()) as JournalView;
+    const trade = view.trips.find(
+      (t) => t.rawSymbols[0] === "WINZ26" && t.entryTs === Date.parse("2026-12-01T09:22:00-03:00"),
+    )!;
+    // still measured and drawn on WINZ26's own 1-minute bars
+    expect(trade).toMatchObject({ mae: 270, mfe: 25, excursionTf: "1m" });
+    const chart = (await (
+      await buildApp(ctx).request(`/api/journal/trips/${trade.id}/bars?tf=1m`)
+    ).json()) as TripBarsResult;
+    expect(chart).toMatchObject({ tf: "1m", source: "stored" });
+    expect(chart.bars.find((b) => b.ts === Date.UTC(2026, 11, 1, 12, 22))?.close).toBe(180880);
+    // and the WINV26 trade now has its bars too
+    const v = view.trips.find((t) => t.rawSymbols[0] === "WINV26")!;
+    expect(v.mae).not.toBeNull();
+  });
+});

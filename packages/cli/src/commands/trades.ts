@@ -138,11 +138,12 @@ export async function runTradesImport(ctx: CliContext, opts: TradesImportOptions
     .map((f) => (f.executedAt === undefined ? Number.NaN : Date.parse(f.executedAt)))
     .filter((t) => !Number.isNaN(t));
   if (stamps.length === 0) fail("none of the trades carry a timestamp, so none can be day-tagged");
-  const from = isoDay(Math.min(...stamps) - 7 * 86_400_000);
+  // reduce, not Math.min(...stamps): a spread of a long history overflows the stack
+  const first = stamps.reduce((a, b) => (b < a ? b : a));
+  const last = stamps.reduce((a, b) => (b > a ? b : a));
+  const from = isoDay(first - 7 * 86_400_000);
   const importedOn = isoDay(Date.now());
-  const to = isoDay(
-    Math.max(Date.parse(`${importedOn}T00:00:00Z`), Math.max(...stamps)) + 5 * 86_400_000,
-  );
+  const to = isoDay(Math.max(Date.parse(`${importedOn}T00:00:00Z`), last) + 5 * 86_400_000);
 
   const resolver = makeSessionResolver(ctx.config, ctx.store.dataDir);
   const windowsBySymbol: Record<string, SessionWindow[]> = {};

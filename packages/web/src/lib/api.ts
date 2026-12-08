@@ -94,11 +94,14 @@ export class ApiError extends Error {
   readonly hint: string | null;
   readonly position: number | null;
   readonly length: number | null;
+  /** The whole response body: some routes send a partial result along with the error. */
+  readonly body: unknown;
 
   constructor(status: number, body: ApiErrorBody) {
     super(body.error);
     this.name = "ApiError";
     this.status = status;
+    this.body = body;
     this.hint = body.hint ?? null;
     this.position = typeof body.position === "number" ? body.position : null;
     this.length = typeof body.length === "number" ? body.length : null;
@@ -163,6 +166,8 @@ export interface JournalQuery {
 export interface JournalImportResult {
   added: number;
   duplicates: number;
+  /** Orders already in the journal that this file lists further along (a partial fill completed). */
+  updated: number;
   total: number;
   symbols: string[];
   layout: "fills" | "round-trips";
@@ -170,7 +175,14 @@ export interface JournalImportResult {
   skipped: { line: number; reason: string }[];
   multipliers: MultiplierCheck[];
   taggedDays: number | null;
-  replaced: { symbol: string; date: string; removed: number; added: number; notesLost: number }[];
+  replaced: {
+    symbol: string;
+    date: string;
+    removed: number;
+    added: number;
+    notesMoved: number;
+    notesLost: number;
+  }[];
   kept: { symbol: string; date: string; skipped: number }[];
 }
 
@@ -184,6 +196,9 @@ export interface BarsImportResult {
     from: string | null;
     to: string | null;
     added: boolean;
+    /** Earlier exports of the same contract and size that this one covers (removed). */
+    superseded: number;
+    warnings: string[];
   }[];
   errors: { name: string; error: string }[];
   symbols: {

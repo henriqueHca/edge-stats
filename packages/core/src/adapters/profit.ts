@@ -15,10 +15,14 @@
   each trading day comes from the contract that traded the most contracts
   that day, so roll weeks follow the volume. Every bar keeps its contract,
   which the journal uses to draw a trade only over its own contract.
-  Exports overlap (re-exporting a contract later repeats its history), so
-  the store is rebuilt from the folder on every sync and, where two files
-  hold the same bar, the file that reaches further wins: a bar exported
-  while it was still forming gets its final values from the later file.
+  Each dated contract (WINZ26) is also stored whole as its own series
+  (WIN~WINZ26), so a trade in the contract that lost a roll-week day still
+  has its bars. Exports overlap (re-exporting a contract later repeats its
+  history), so the store is rebuilt from the folder on every sync and,
+  where two files hold the same bar, the file that reaches further wins: a
+  bar exported while it was still forming gets its final values from the
+  later file. Importing an export drops the earlier ones of the same
+  contract and bar size whose dates it covers, so the folder stays small.
 
   adapterOptions:
     {
@@ -33,15 +37,17 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { DateTime } from "luxon";
 import { z } from "zod";
+import { SYMBOL_NAME } from "../config";
 import { decodeStatement, normalizeHeader, parseNumber } from "../journal/csv";
-import { journalSymbol } from "../journal/trips";
-import type { BarRow } from "../store/store";
+import { isContractCode, journalSymbol } from "../journal/trips";
+import { contractSeriesName, type BarRow } from "../store/store";
 import type { Adapter, AdapterContext, FetchRequest } from "./types";
 
 export const PROFIT_TZ = "America/Sao_Paulo";
@@ -61,6 +67,8 @@ export interface ProfitBar {
   close: number;
   /** Contracts (or shares) traded. */
   volume: number;
+  /** The bar's trading date, Brasília (yyyy-mm-dd); computed from ts when absent. */
+  day?: string;
 }
 
 export interface ParsedProfitBars {
@@ -70,23 +78,59 @@ export interface ParsedProfitBars {
   root: string;
   /** Ascending by time, one bar per timestamp. */
   bars: ProfitBar[];
-  /** Bar spacing in minutes: the most common gap between consecutive bars. */
+  /** Bar size in minutes: the smallest gap between bars that recurs (see barMinutes). */
   tfMinutes: number;
   /** Lines that were neither a bar nor the header, with the reason. */
   skipped: { line: number; reason: string }[];
+  /** Things read but not as expected (volume missing), for the import report. */
+  warnings: string[];
 }
 
 const DATE = /^(\d{2})\/(\d{2})\/(\d{4})$/;
 const TIME = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/;
+/**
+ * What Profit names an asset: letters and digits (WINZ26, PETR4, BOVA11,
+ * WINFUT), optionally a continuous marker ($, $N). Anything else is not an
+ * export, and is refused before it can name a symbol or a folder.
+ */
+const ASSET_CODE = /^[A-Z0-9]{1,16}(?:\$[A-Z]?)?$/;
 
 /** The futures root of a contract code (WINZ26 → WIN, WIN$N → WIN), else the code. */
 export function profitRoot(contract: string): string {
   return journalSymbol(contract, []);
 }
 
+/*
+  Local wall clock → UTC, cached per date and hour: the zone's offset can
+  only change on the hour, and a full export is tens of thousands of lines
+  (a Luxon DateTime per line made parsing the slowest step of an import).
+*/
+const hourStarts = new Map<string, number>();
+function localMillis(
+  zone: string,
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+): number | null {
+  if (minute > 59 || second > 59) return null;
+  const key = `${zone}|${year}|${month}|${day}|${hour}`;
+  let base = hourStarts.get(key);
+  if (base === undefined) {
+    const dt = DateTime.fromObject({ year, month, day, hour }, { zone });
+    base = dt.isValid ? dt.toMillis() : Number.NaN;
+    if (hourStarts.size > 200_000) hourStarts.clear();
+    hourStarts.set(key, base);
+  }
+  return Number.isNaN(base) ? null : base + minute * 60_000 + second * 1000;
+}
+
 /**
  * Parse one Profit chart export. Throws when the file is not one: no
- * bar lines, more than one contract, or a daily export (no time column).
+ * bar lines, more than one contract, an asset code Profit would not
+ * write, or a daily export (no time column).
  */
 export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfitBars {
   const lines = text.split(/\r?\n/);
@@ -94,6 +138,7 @@ export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfi
   const skipped: ParsedProfitBars["skipped"] = [];
   let contract: string | null = null;
   let dailyRows = 0;
+  let noVolume = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i]?.trim() ?? "";
     if (raw === "") continue;
@@ -121,10 +166,16 @@ export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfi
       continue;
     }
     const symbol = sym.toUpperCase();
-    if (contract === null) contract = symbol;
-    else if (symbol !== contract) {
+    if (contract === null) {
+      if (!ASSET_CODE.test(symbol) || !SYMBOL_NAME.test(profitRoot(symbol))) {
+        throw new Error(
+          `'${sym.slice(0, 40)}' is not an asset code Profit exports (letters and digits, like WINZ26, WIN$N or PETR4) (line ${n})`,
+        );
+      }
+      contract = symbol;
+    } else if (symbol !== contract) {
       throw new Error(
-        `one Profit export holds one asset: found ${contract} and ${symbol} (line ${n})`,
+        `one Profit export holds one asset: found ${contract} and ${symbol.slice(0, 40)} (line ${n})`,
       );
     }
     const open = parseNumber(o, ",");
@@ -135,23 +186,33 @@ export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfi
       skipped.push({ line: n, reason: "missing price" });
       continue;
     }
-    const local = DateTime.fromObject(
-      {
-        year: Number(d[3]),
-        month: Number(d[2]),
-        day: Number(d[1]),
-        hour: Number(t[1]),
-        minute: Number(t[2]),
-        second: Number(t[3] ?? 0),
-      },
-      { zone: timeZone },
+    const year = Number(d[3]);
+    const month = Number(d[2]);
+    const dayOfMonth = Number(d[1]);
+    const ts = localMillis(
+      timeZone,
+      year,
+      month,
+      dayOfMonth,
+      Number(t[1]),
+      Number(t[2]),
+      Number(t[3] ?? 0),
     );
-    if (!local.isValid) {
+    if (ts === null || month < 1 || month > 12 || dayOfMonth < 1 || dayOfMonth > 31) {
       skipped.push({ line: n, reason: `invalid date/time ${date} ${time}` });
       continue;
     }
-    const ts = local.toMillis();
-    byTs.set(ts, { ts, open, high, low, close, volume: parseNumber(qty, ",") ?? 0 });
+    const volume = parseNumber(qty, ",");
+    if (volume === null) noVolume += 1;
+    byTs.set(ts, {
+      ts,
+      open,
+      high,
+      low,
+      close,
+      volume: volume ?? 0,
+      day: `${d[3]}-${d[2]}-${d[1]}`,
+    });
   }
   if (contract === null) {
     if (dailyRows > 0) {
@@ -164,12 +225,34 @@ export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfi
     );
   }
   const bars = [...byTs.values()].sort((a, b) => a.ts - b.ts);
-  return { contract, root: profitRoot(contract), bars, tfMinutes: modalGapMinutes(bars), skipped };
+  const warnings: string[] = [];
+  if (noVolume > 0) {
+    warnings.push(
+      `${noVolume} bar(s) have no contracts column (the 9th); their volume reads as 0, which matters when two contracts compete for a roll day`,
+    );
+  }
+  return {
+    contract,
+    root: profitRoot(contract),
+    bars,
+    tfMinutes: barMinutes(bars),
+    skipped,
+    warnings,
+  };
 }
 
-/** Most common gap between consecutive bars of the same day, in minutes (1 when unknown). */
-function modalGapMinutes(bars: ProfitBar[]): number {
+/**
+ * The bar size of an export, in minutes: the smallest gap between
+ * consecutive bars that recurs. Not the most common gap: in a thin
+ * contract (a second-month future, BIT) most 1-minute bars are missing,
+ * and 2-minute gaps can outnumber 1-minute ones; but a 5-minute export
+ * never has a 1-minute gap. Gaps over 4 hours (overnight, weekends) are
+ * ignored. "Recurs" means at least 2% of the gaps (and twice), so a
+ * stray bar off the grid does not shrink the size of a coarse export.
+ */
+function barMinutes(bars: ProfitBar[]): number {
   const counts = new Map<number, number>();
+  let total = 0;
   for (let i = 1; i < bars.length; i += 1) {
     const prev = bars[i - 1];
     const cur = bars[i];
@@ -177,24 +260,69 @@ function modalGapMinutes(bars: ProfitBar[]): number {
     const gap = Math.round((cur.ts - prev.ts) / 60_000);
     if (gap <= 0 || gap > 240) continue;
     counts.set(gap, (counts.get(gap) ?? 0) + 1);
+    total += 1;
   }
-  let best = 1;
-  let bestCount = 0;
-  for (const [gap, count] of counts) {
-    if (count > bestCount || (count === bestCount && gap < best)) {
-      best = gap;
-      bestCount = count;
-    }
-  }
-  return best;
+  if (total === 0) return 1;
+  const floor = total < 20 ? 1 : Math.max(2, Math.ceil(total * 0.02));
+  const recurring = [...counts].filter(([, n]) => n >= floor).map(([gap]) => gap);
+  return recurring.length > 0 ? Math.min(...recurring) : Math.min(...counts.keys());
 }
 
 export function readProfitFile(file: string): ParsedProfitBars {
   return parseProfitBars(decodeStatement(readFileSync(file)));
 }
 
+/*
+  Parsed exports, kept while their file is unchanged: `edgestats serve`
+  re-syncs on every upload, and re-reading a folder of untouched exports
+  was most of the cost. Keyed by path, checked by size and mtime.
+*/
+const parsedFiles = new Map<string, { size: number; mtimeMs: number; parsed: ParsedProfitBars }>();
+function readProfitFileCached(file: string): ParsedProfitBars {
+  const st = statSync(file);
+  const hit = parsedFiles.get(file);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.parsed;
+  const parsed = readProfitFile(file);
+  parsedFiles.set(file, { size: st.size, mtimeMs: st.mtimeMs, parsed });
+  return parsed;
+}
+
 export function profitImportDir(dataDir: string, path: string = PROFIT_IMPORT_DIR): string {
   return isAbsolute(path) ? path : resolve(dataDir, path);
+}
+
+/** Brasília trading date of a bar, cached per UTC hour. */
+const hourDays = new Map<string, string>();
+function dayOf(bar: ProfitBar, timeZone: string): string {
+  if (bar.day !== undefined && timeZone === PROFIT_TZ) return bar.day;
+  const key = `${timeZone}|${Math.floor(bar.ts / 3_600_000)}`;
+  let day = hourDays.get(key);
+  if (day === undefined) {
+    day = DateTime.fromMillis(bar.ts, { zone: timeZone }).toISODate() ?? "";
+    if (hourDays.size > 200_000) hourDays.clear();
+    hourDays.set(key, day);
+  }
+  return day;
+}
+
+/**
+ * Every contract of a root as its own series, overlapping exports resolved
+ * in favour of the file that reaches further.
+ */
+export function profitContractSeries(
+  files: ParsedProfitBars[],
+  root: string,
+): Map<string, Map<number, ProfitBar>> {
+  const mine = files
+    .filter((f) => f.root === root)
+    .sort((a, b) => (a.bars.at(-1)?.ts ?? 0) - (b.bars.at(-1)?.ts ?? 0));
+  const perContract = new Map<string, Map<number, ProfitBar>>();
+  for (const f of mine) {
+    const series = perContract.get(f.contract) ?? new Map<number, ProfitBar>();
+    for (const b of f.bars) series.set(b.ts, b);
+    perContract.set(f.contract, series);
+  }
+  return perContract;
 }
 
 /**
@@ -207,22 +335,18 @@ export function continuousProfitSeries(
   root: string,
   timeZone = PROFIT_TZ,
 ): { contract: string; bar: ProfitBar }[] {
-  const mine = files
-    .filter((f) => f.root === root)
-    .sort((a, b) => (a.bars.at(-1)?.ts ?? 0) - (b.bars.at(-1)?.ts ?? 0));
-  const perContract = new Map<string, Map<number, ProfitBar>>();
-  for (const f of mine) {
-    const series = perContract.get(f.contract) ?? new Map<number, ProfitBar>();
-    for (const b of f.bars) series.set(b.ts, b);
-    perContract.set(f.contract, series);
-  }
-  const dayOf = (ts: number): string =>
-    DateTime.fromMillis(ts, { zone: timeZone }).toISODate() ?? "";
+  return rollByVolume(profitContractSeries(files, root), timeZone);
+}
+
+function rollByVolume(
+  perContract: Map<string, Map<number, ProfitBar>>,
+  timeZone: string,
+): { contract: string; bar: ProfitBar }[] {
   // volume per (day, contract)
   const volume = new Map<string, Map<string, number>>();
   for (const [contract, series] of perContract) {
     for (const b of series.values()) {
-      const day = dayOf(b.ts);
+      const day = dayOf(b, timeZone);
       const row = volume.get(day) ?? new Map<string, number>();
       row.set(contract, (row.get(contract) ?? 0) + b.volume);
       volume.set(day, row);
@@ -243,10 +367,28 @@ export function continuousProfitSeries(
   const out: { contract: string; bar: ProfitBar }[] = [];
   for (const [contract, series] of perContract) {
     for (const b of series.values()) {
-      if (winner.get(dayOf(b.ts)) === contract) out.push({ contract, bar: b });
+      if (winner.get(dayOf(b, timeZone)) === contract) out.push({ contract, bar: b });
     }
   }
   return out.sort((a, b) => a.bar.ts - b.bar.ts);
+}
+
+/** Saved exports are named CONTRACT_<n>min_<from>_<to>_<hash>.csv ($ written as -). */
+const SAVED_NAME =
+  /^([A-Z0-9]+(?:-[A-Z]?)?)_(\d+)min_(\d{4}-\d{2}-\d{2}|x)_(\d{4}-\d{2}-\d{2}|x)_([0-9a-f]{12})\.csv$/;
+
+function savedNameParts(
+  name: string,
+): { contract: string; tfMinutes: number; from: string; to: string; hash: string } | null {
+  const m = SAVED_NAME.exec(name);
+  if (!m) return null;
+  return {
+    contract: (m[1] ?? "").replace("-", "$"),
+    tfMinutes: Number(m[2]),
+    from: m[3] ?? "x",
+    to: m[4] ?? "x",
+    hash: m[5] ?? "",
+  };
 }
 
 function* exportFiles(dir: string): Generator<string> {
@@ -260,7 +402,7 @@ function* exportFiles(dir: string): Generator<string> {
 export const profitAdapter: Adapter = {
   id: "profit",
   title: "Profit (Nelogica) chart exports",
-  doc: "Imports intraday bars exported from Profit charts (B3 futures and stocks: WIN, WDO, BIT, …), in 1 minute, 5 minutes or any other intraday size. Drop the exports in <dataDir>/imports/profit, or use `edgestats bars import`; contracts roll by daily volume into one series per root and bar size.",
+  doc: "Imports intraday bars exported from Profit charts (B3 futures and stocks: WIN, WDO, BIT, …), in 1 minute, 5 minutes or any other intraday size. Drop the exports in <dataDir>/imports/profit, or use `edgestats bars import`; contracts roll by daily volume into one series per root and bar size, and each dated contract is also kept whole.",
   requiresEnv: [],
   rebuildOnSync: true,
   async *fetchBars(ctx: AdapterContext, req: FetchRequest): AsyncGenerator<BarRow[]> {
@@ -269,9 +411,12 @@ export const profitAdapter: Adapter = {
     const dir = profitImportDir(ctx.dataDir, opts.path);
     const parsed: ParsedProfitBars[] = [];
     for (const file of exportFiles(dir)) {
+      // A file this import saved names its contract: other roots are not read.
+      const named = savedNameParts(file.slice(dir.length + 1));
+      if (named && profitRoot(named.contract) !== root) continue;
       let p: ParsedProfitBars;
       try {
-        p = readProfitFile(file);
+        p = readProfitFileCached(file);
       } catch (err) {
         ctx.log(`profit: skipped ${file}: ${err instanceof Error ? err.message : String(err)}`);
         continue;
@@ -280,21 +425,44 @@ export const profitAdapter: Adapter = {
       parsed.push(p);
     }
     // Each bar size is its own series (tf=1m, tf=5m, …): a 5-minute export
-    // reaches further back, a 1-minute export is finer; the journal reads the
-    // finest one that covers a trade.
+    // reaches further back, a 1-minute export is finer. MAE/MFE are measured
+    // on the finest size covering a trade; the chart shows the size chosen.
     const sizes = [...new Set(parsed.map((p) => p.tfMinutes))].sort((a, b) => a - b);
+    const inRange = (bar: ProfitBar): boolean =>
+      (req.sinceMs === null || bar.ts > req.sinceMs) && bar.ts <= req.untilMs;
+    const row = (symbol: string, tf: string, contract: string, bar: ProfitBar): BarRow => ({
+      symbol,
+      tf,
+      ts: bar.ts,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+      contract,
+    });
     for (const minutes of sizes) {
       const tf = `${minutes}m`;
-      const series = continuousProfitSeries(
+      const perContract = profitContractSeries(
         parsed.filter((p) => p.tfMinutes === minutes),
         root,
       );
+      const series = rollByVolume(perContract, PROFIT_TZ);
       const batch: BarRow[] = [];
       for (const { contract, bar } of series) {
-        if (req.sinceMs !== null && bar.ts <= req.sinceMs) continue;
-        if (bar.ts > req.untilMs) continue;
-        batch.push({ symbol: ctx.symbol.symbol, tf, ...bar, contract });
+        if (!inRange(bar)) continue;
+        batch.push(row(ctx.symbol.symbol, tf, contract, bar));
         if (batch.length >= 50_000) yield batch.splice(0, batch.length);
+      }
+      // Each dated contract whole, for trades in the contract the roll skipped.
+      for (const [contract, bars] of perContract) {
+        if (!isContractCode(contract)) continue;
+        const name = contractSeriesName(ctx.symbol.symbol, contract);
+        for (const bar of bars.values()) {
+          if (!inRange(bar)) continue;
+          batch.push(row(name, tf, contract, bar));
+          if (batch.length >= 50_000) yield batch.splice(0, batch.length);
+        }
       }
       if (batch.length > 0) yield batch;
       ctx.log(`profit: ${root} ${tf}: ${series.length} bars`);
@@ -316,29 +484,36 @@ export interface SavedProfitExport {
   added: boolean;
   /** Where the export now lives, inside the data dir. */
   savedAs: string;
+  /** Earlier exports of the same contract and bar size whose dates this one covers, now removed. */
+  superseded: number;
+  /** Things read but not as expected, for the import report. */
+  warnings: string[];
 }
 
 /**
  * Validate a Profit export and keep a copy in the import folder, named by
  * contract, timeframe, range and content hash (so importing the same file
- * twice keeps one copy). Throws, saving nothing, when it is not an export.
+ * twice keeps one copy). Earlier exports of the same contract and bar size
+ * whose dates fall inside this one's are removed: this one repeats their
+ * bars, with final values. Throws, saving nothing, when it is not an export.
+ * `dirFor` picks the folder per root (a symbol configured with its own
+ * adapterOptions.path); default <dataDir>/imports/profit.
  */
 export function saveProfitExport(
   dataDir: string,
   name: string,
   bytes: Uint8Array,
+  dirFor: (root: string) => string = () => profitImportDir(dataDir),
 ): SavedProfitExport {
   const parsed = parseProfitBars(decodeStatement(bytes));
   const first = parsed.bars[0];
   const last = parsed.bars.at(-1);
-  const day = (ts: number | undefined): string | null =>
-    ts === undefined ? null : DateTime.fromMillis(ts, { zone: PROFIT_TZ }).toISODate();
-  const from = day(first?.ts);
-  const to = day(last?.ts);
+  const from = first ? dayOf(first, PROFIT_TZ) : null;
+  const to = last ? dayOf(last, PROFIT_TZ) : null;
   const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 12);
-  const safe = parsed.contract.replace(/[^\w$]/g, "_").replace(/\$/g, "-");
+  const safe = parsed.contract.replace(/\$/g, "-");
   const fileName = `${safe}_${parsed.tfMinutes}min_${from ?? "x"}_${to ?? "x"}_${hash}.csv`;
-  const dir = profitImportDir(dataDir);
+  const dir = dirFor(parsed.root);
   mkdirSync(dir, { recursive: true });
   const target = join(dir, fileName);
   const added = !existsSync(target);
@@ -346,6 +521,26 @@ export function saveProfitExport(
     const tmp = `${target}.tmp`;
     writeFileSync(tmp, bytes);
     renameSync(tmp, target);
+  }
+  let superseded = 0;
+  if (from !== null && to !== null) {
+    for (const other of readdirSync(dir)) {
+      const o = savedNameParts(other);
+      if (
+        o === null ||
+        other === fileName ||
+        o.contract !== parsed.contract ||
+        o.tfMinutes !== parsed.tfMinutes ||
+        o.from === "x" ||
+        o.to === "x"
+      ) {
+        continue;
+      }
+      if (o.from >= from && o.to <= to) {
+        rmSync(join(dir, other), { force: true });
+        superseded += 1;
+      }
+    }
   }
   return {
     name,
@@ -356,8 +551,16 @@ export function saveProfitExport(
     from,
     to,
     added,
-    savedAs: join(PROFIT_IMPORT_DIR, fileName),
+    savedAs: inside(dataDir, target),
+    superseded,
+    warnings: parsed.warnings,
   };
+}
+
+/** A path relative to the data dir when it lies inside it, else absolute. */
+function inside(dataDir: string, target: string): string {
+  const rel = relative(resolve(dataDir), target);
+  return rel.startsWith("..") || isAbsolute(rel) ? target : rel;
 }
 
 /** True for B3 futures codes (WINZ26, WDOF27, WIN$N, WINFUT); stocks and FIIs are not. */

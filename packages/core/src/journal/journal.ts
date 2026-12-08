@@ -6,25 +6,25 @@
     notes.json     what you wrote per trade, keyed by trade id
     settings.json  zone, contract multipliers and costs, setup and tag lists
 
-  Trades are not stored: they are rebuilt from the fills on every read, so
-  fixing a multiplier or importing a missing fill re-prices history. A
-  trade's id is its first fill's id, so notes stay attached across
-  re-imports.
+  Trades are not stored: they are rebuilt from the fills (and cached until
+  a file changes), so fixing a multiplier or importing a missing fill
+  re-prices history. A trade's id is its first fill's id (a reversal's
+  second trade adds "-r"), so notes stay attached across re-imports.
 
   Writes go through a temp file and a rename, so a crash mid-write leaves
   the previous version intact.
 */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { DateTime } from "luxon";
 import { z } from "zod";
 import type { EdgeStatsConfig } from "../config";
 import { defaultSessionKey } from "../config";
 import { makeSessionResolver } from "../calendar";
 import type { SessionWindow } from "../calendar/types";
-import type { Store } from "../store/store";
+import { contractSeriesName, type Store } from "../store/store";
 import { sqlNum, sqlPath, sqlStr } from "../util/sql";
-import { asNum, asStr } from "../util/values";
+import { asNum, asStr, extent } from "../util/values";
 import { buildTradeTags, writeTradeTags, type TradeFill } from "../trades";
 import type { ReportedTrip } from "./csv";
 import {
@@ -35,6 +35,7 @@ import {
   equityCurve,
   filterTrips,
   groupSummaries,
+  isContractCode,
   journalSymbol,
   setupOf,
   summarize,
@@ -48,6 +49,7 @@ import {
   type JournalSettings,
   type JournalSummary,
   type JournalTrip,
+  type RoundTrip,
   type TripNote,
 } from "./trips";
 
@@ -66,6 +68,7 @@ const fillSchema = z.object({
   executedAt: z.string(),
   source: z.string(),
   layout: z.enum(["fills", "round-trips"]).optional(),
+  orderId: z.string().optional(),
 });
 
 export const tripNoteSchema = z
@@ -96,10 +99,39 @@ function readJson<T>(path: string, schema: z.ZodType<T>, fallback: T): T {
   return schema.parse(JSON.parse(readFileSync(path, "utf8")));
 }
 
+/** Writes per journal file in this process, so caches never trust an mtime alone. */
+const writes = new Map<string, number>();
+
+function written(path: string): void {
+  writes.set(path, (writes.get(path) ?? 0) + 1);
+}
+
 function writeJson(path: string, value: unknown): void {
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
   renameSync(tmp, path);
+  written(path);
+}
+
+/** fills.json: one fill per line, still plain JSON to read or edit, a third the size. */
+function writeFills(path: string, fills: JournalFill[]): void {
+  const tmp = `${path}.tmp`;
+  const lines = fills.map((f) => `    ${JSON.stringify(f)}`).join(",\n");
+  writeFileSync(tmp, `{\n  "version": 1,\n  "fills": [\n${lines}\n  ]\n}\n`);
+  renameSync(tmp, path);
+  written(path);
+}
+
+/** A file's identity for caching: this process's writes, size and mtime. */
+function stamp(path: string): string {
+  let st = "none";
+  try {
+    const s = statSync(path);
+    st = `${s.size}:${s.mtimeMs}`;
+  } catch {
+    // missing file
+  }
+  return `${writes.get(path) ?? 0}:${st}`;
 }
 
 export interface JournalData {
@@ -108,36 +140,63 @@ export interface JournalData {
   settings: JournalSettings;
 }
 
-export function loadJournal(dataDir: string): JournalData {
-  const dir = journalDir(dataDir);
-  const fills = readJson(join(dir, "fills.json"), z.object({ fills: z.array(fillSchema) }), {
-    fills: [],
-  }).fills;
-  const notes = readJson(
-    join(dir, "notes.json"),
+function loadFills(dataDir: string): JournalFill[] {
+  return readJson(
+    join(journalDir(dataDir), "fills.json"),
+    z.object({ fills: z.array(fillSchema) }),
+    { fills: [] },
+  ).fills;
+}
+
+function loadNotes(dataDir: string): Record<string, TripNote> {
+  return readJson(
+    join(journalDir(dataDir), "notes.json"),
     z.object({ notes: z.record(z.string(), tripNoteSchema) }),
     { notes: {} },
   ).notes as Record<string, TripNote>;
+}
+
+/** The journal settings alone (no fills read): zone, multipliers, lists. */
+export function loadJournalSettings(dataDir: string): JournalSettings {
   const stored = readJson(
-    join(dir, "settings.json"),
+    join(journalDir(dataDir), "settings.json"),
     journalSettingsSchema.partial(),
     {} as Partial<JournalSettings>,
   );
-  return { fills, notes, settings: { ...defaultJournalSettings(), ...stored } };
+  return { ...defaultJournalSettings(), ...stored };
+}
+
+export function loadJournal(dataDir: string): JournalData {
+  return {
+    fills: loadFills(dataDir),
+    notes: loadNotes(dataDir),
+    settings: loadJournalSettings(dataDir),
+  };
 }
 
 export interface ImportFillsResult {
   added: number;
   duplicates: number;
+  /** Orders already in the journal that this export lists further along (a partial fill that completed), updated in place. */
+  updated: number;
   total: number;
   symbols: string[];
   /**
-   * Symbol-days the journal already had from a different export (no fill in
-   * common), where this import's file is the more precise kind and replaced
-   * them: an order list beats an operations report.
+   * Trades the journal had from a less precise export, replaced by this
+   * file's fills covering the same time: an order list beats an operations
+   * report. Per symbol and day.
    */
-  replaced: { symbol: string; date: string; removed: number; added: number; notesLost: number }[];
-  /** Symbol-days kept from the earlier, at least as precise export; this file's fills for them were left out. */
+  replaced: {
+    symbol: string;
+    date: string;
+    removed: number;
+    added: number;
+    /** Notes moved to the replacing trade (same time and direction). */
+    notesMoved: number;
+    /** Notes left on a trade that no longer exists (kept in notes.json). */
+    notesLost: number;
+  }[];
+  /** This file's trades left out: the journal has the same time from a more precise export. */
   kept: { symbol: string; date: string; skipped: number }[];
 }
 
@@ -147,18 +206,67 @@ function layoutRank(layout: JournalFill["layout"]): number {
   return layout === undefined ? 0 : LAYOUT_RANK[layout];
 }
 
+/** Report times are whole minutes; two trades this close still overlap. */
+const OVERLAP_SLACK_MS = 60_000;
+
+interface Segment {
+  fills: JournalFill[];
+  start: number;
+  end: number;
+  fresh: boolean;
+}
+
 /**
- * Merge fills into the journal; fills already present (same id) are skipped.
+ * Split one symbol's fills (time order) into flat-to-flat segments: a
+ * segment opens when the position leaves zero and closes when it returns.
+ * A segment is a trade, or a run of trades that never went flat.
+ */
+function segments(fills: JournalFill[], fresh: Set<JournalFill>): Segment[] {
+  const out: Segment[] = [];
+  let cur: Segment | null = null;
+  let pos = 0;
+  for (const f of fills) {
+    const t = Date.parse(f.executedAt);
+    if (cur === null) {
+      cur = { fills: [], start: t, end: t, fresh: false };
+      out.push(cur);
+    }
+    cur.fills.push(f);
+    cur.end = t;
+    if (fresh.has(f)) cur.fresh = true;
+    pos += f.side === "buy" ? f.quantity : -f.quantity;
+    if (Math.abs(pos) < 1e-9) {
+      pos = 0;
+      cur = null;
+    }
+  }
+  return out;
+}
+
+function overlaps(a: Segment, b: Segment): boolean {
+  return a.start <= b.end + OVERLAP_SLACK_MS && b.start <= a.end + OVERLAP_SLACK_MS;
+}
+
+/**
+ * Merge fills into the journal.
  *
- * The same day can arrive in two kinds of export: an operations report
- * (one row per operation, minute times, rounded averages) and an order
- * list (one row per execution, to the millisecond). Their fills never
- * share ids, so merging both would count every trade twice. When a
- * symbol-day is already in the journal and this import has no fill in
- * common with it, the more precise kind wins: an order list replaces a
- * report's day, and a report's day is left out where the journal already
- * has it. Notes on replaced trades are dropped from view (their trade
- * ids change) and counted in the result.
+ * - A fill already present (same id) is a duplicate.
+ * - A fill naming an order already in the journal (order lists carry the
+ *   order id) updates it when this export shows it further along: an order
+ *   exported while partially executed, then again once complete, counts
+ *   once, with its final quantity and price. The fill keeps its id, so the
+ *   trade's note stays.
+ * - The same trades can arrive in two kinds of export: an operations
+ *   report (one row per operation, minute times, rounded averages) and an
+ *   order list (one row per order, to the second). Their fills never share
+ *   ids. Where a trade from the less precise kind overlaps in time a trade
+ *   from the more precise kind, and one of them is new, the less precise
+ *   one goes: replaced in the journal, or left out of this import. Trades
+ *   only one file has are kept, so a midday order list and an evening
+ *   report add up to the whole day. Exports of the same kind always merge
+ *   (two accounts, or a morning and an afternoon file). A replaced trade's
+ *   note moves to the trade replacing it when both start in the same
+ *   direction.
  */
 export function importJournalFills(
   dataDir: string,
@@ -169,75 +277,169 @@ export function importJournalFills(
   mkdirSync(dir, { recursive: true });
   const { fills: existing, notes, settings } = loadJournal(dataDir);
   const zone = opts.timeZone ?? settings.timeZone;
-  const dayKey = (f: JournalFill): string =>
-    `${f.symbol}|${DateTime.fromISO(f.executedAt, { zone }).toISODate() ?? ""}`;
   const tagged = incoming.map((f) => (opts.layout ? { ...f, layout: opts.layout } : f));
-  const existingIds = new Set(existing.map((f) => f.id));
 
-  const byKey = <T extends JournalFill>(list: T[]): Map<string, T[]> => {
-    const m = new Map<string, T[]>();
-    for (const f of list) {
-      const k = dayKey(f);
-      const arr = m.get(k) ?? [];
-      arr.push(f);
-      m.set(k, arr);
-    }
-    return m;
-  };
-  const oldDays = byKey(existing);
-  const newDays = byKey(tagged);
-
-  const replaced: ImportFillsResult["replaced"] = [];
-  const kept: ImportFillsResult["kept"] = [];
-  const dropKeys = new Set<string>();
-  const skipKeys = new Set<string>();
-  for (const [key, mine] of newDays) {
-    const theirs = oldDays.get(key);
-    if (!theirs || mine.some((f) => existingIds.has(f.id))) continue;
-    const [symbol = "", date = ""] = key.split("|");
-    const oldRank = Math.max(...theirs.map((f) => layoutRank(f.layout)));
-    const newRank = layoutRank(opts.layout);
-    if (newRank > oldRank) {
-      dropKeys.add(key);
-      const oldIds = new Set(theirs.flatMap((f) => [f.id, `${f.id}-r`]));
-      replaced.push({
-        symbol,
-        date,
-        removed: theirs.length,
-        added: mine.length,
-        notesLost: Object.keys(notes).filter((id) => oldIds.has(id)).length,
-      });
-    } else {
-      skipKeys.add(key);
-      kept.push({ symbol, date, skipped: mine.length });
-    }
-  }
-
-  const fills = existing.filter((f) => !dropKeys.has(dayKey(f)));
-  const ids = new Set(fills.map((f) => f.id));
-  let added = 0;
+  // 1. Duplicates and order updates.
+  const working = existing.slice();
+  const indexById = new Map(working.map((f, i) => [f.id, i]));
+  const orderKey = (f: JournalFill): string | null =>
+    f.orderId === undefined ? null : `${f.symbol}|${f.orderId}`;
+  const indexByOrder = new Map<string, number>();
+  working.forEach((f, i) => {
+    const k = orderKey(f);
+    if (k !== null) indexByOrder.set(k, i);
+  });
+  const fresh: JournalFill[] = [];
+  const freshByOrder = new Map<string, number>();
+  const freshIds = new Set<string>();
   let duplicates = 0;
+  let updated = 0;
+  const later = (a: JournalFill, b: JournalFill): boolean =>
+    a.executedAt > b.executedAt || (a.executedAt === b.executedAt && a.quantity > b.quantity);
   for (const f of tagged) {
-    if (skipKeys.has(dayKey(f))) continue;
-    if (ids.has(f.id)) {
+    const k = orderKey(f);
+    if (k !== null) {
+      const i = indexByOrder.get(k);
+      const cur = i === undefined ? undefined : working[i];
+      if (i !== undefined && cur !== undefined) {
+        if (later(f, cur)) {
+          working[i] = { ...f, id: cur.id };
+          updated += 1;
+        } else {
+          duplicates += 1;
+        }
+        continue;
+      }
+      const j = freshByOrder.get(k);
+      const mine = j === undefined ? undefined : fresh[j];
+      if (j !== undefined && mine !== undefined) {
+        if (later(f, mine)) fresh[j] = { ...f, id: mine.id };
+        duplicates += 1;
+        continue;
+      }
+    }
+    const known = indexById.get(f.id);
+    if (known !== undefined || freshIds.has(f.id)) {
+      // Same content imported before the order id was recorded: record it now.
+      const cur = known === undefined ? undefined : working[known];
+      if (k !== null && known !== undefined && cur !== undefined && cur.orderId === undefined) {
+        working[known] = { ...cur, orderId: f.orderId };
+        indexByOrder.set(k, known);
+      }
       duplicates += 1;
       continue;
     }
-    ids.add(f.id);
-    fills.push(f);
-    added += 1;
+    freshIds.add(f.id);
+    if (k !== null) freshByOrder.set(k, fresh.length);
+    fresh.push(f);
   }
+
+  // 2. The same trades from two kinds of export: the more precise kind wins.
+  const freshSet = new Set(fresh);
+  const drop = new Set<JournalFill>();
+  // old trade id → the segment replacing it and its replaced-row key
+  const replacedBy = new Map<string, { seg: Segment; key: string }>();
+  const winnersCounted = new Set<Segment>();
+  const day = (ms: number): string => DateTime.fromMillis(ms, { zone }).toISODate() ?? "";
+  const replaced = new Map<string, ImportFillsResult["replaced"][number]>();
+  const kept = new Map<string, ImportFillsResult["kept"][number]>();
+  const all = [...working, ...fresh];
+  for (const symbol of new Set(fresh.map((f) => f.symbol))) {
+    const mine = all
+      .filter((f) => f.symbol === symbol)
+      .sort((a, b) => a.executedAt.localeCompare(b.executedAt));
+    const byRank = new Map<number, Segment[]>();
+    for (const rank of new Set(mine.map((f) => layoutRank(f.layout)))) {
+      byRank.set(
+        rank,
+        segments(
+          mine.filter((f) => layoutRank(f.layout) === rank),
+          freshSet,
+        ),
+      );
+    }
+    const ranks = [...byRank.keys()].sort((a, b) => a - b);
+    for (const low of ranks) {
+      for (const seg of byRank.get(low) ?? []) {
+        let winner: Segment | undefined;
+        for (const high of ranks) {
+          if (high <= low) continue;
+          winner = (byRank.get(high) ?? []).find((h) => (seg.fresh || h.fresh) && overlaps(seg, h));
+          if (winner) break;
+        }
+        if (!winner) continue;
+        for (const f of seg.fills) drop.add(f);
+        const key = `${symbol}|${day(seg.start)}`;
+        const [, date = ""] = key.split("|");
+        const oldFills = seg.fills.filter((f) => !freshSet.has(f));
+        const newFills = seg.fills.filter((f) => freshSet.has(f));
+        if (oldFills.length > 0) {
+          const r = replaced.get(key) ?? {
+            symbol,
+            date,
+            removed: 0,
+            added: 0,
+            notesMoved: 0,
+            notesLost: 0,
+          };
+          r.removed += oldFills.length;
+          if (!winnersCounted.has(winner)) {
+            winnersCounted.add(winner);
+            r.added += winner.fills.filter((f) => freshSet.has(f)).length;
+          }
+          replaced.set(key, r);
+          const first = seg.fills[0];
+          if (first) replacedBy.set(first.id, { seg: winner, key });
+        }
+        if (newFills.length > 0) {
+          const k = kept.get(key) ?? { symbol, date, skipped: 0 };
+          k.skipped += newFills.length;
+          kept.set(key, k);
+        }
+      }
+    }
+  }
+
+  // 3. Notes of replaced trades follow them when the replacement starts the same way.
+  let notesChanged = false;
+  for (const [oldId, { seg, key }] of replacedBy) {
+    const r = replaced.get(key);
+    for (const suffix of ["", "-r"]) {
+      const note = notes[`${oldId}${suffix}`];
+      if (note === undefined) continue;
+      const oldFirst = all.find((f) => f.id === oldId);
+      const target = seg.fills[0];
+      if (
+        target &&
+        oldFirst &&
+        target.side === oldFirst.side &&
+        notes[`${target.id}${suffix}`] === undefined
+      ) {
+        notes[`${target.id}${suffix}`] = note;
+        delete notes[`${oldId}${suffix}`];
+        notesChanged = true;
+        if (r) r.notesMoved += 1;
+      } else if (r) {
+        r.notesLost += 1;
+      }
+    }
+  }
+
+  const fills = [...working.filter((f) => !drop.has(f)), ...fresh.filter((f) => !drop.has(f))];
+  const added = fresh.filter((f) => !drop.has(f)).length;
   fills.sort((a, b) => a.executedAt.localeCompare(b.executedAt));
-  writeJson(join(dir, "fills.json"), { version: 1, fills });
+  writeFills(join(dir, "fills.json"), fills);
+  if (notesChanged) writeJson(join(dir, "notes.json"), { version: 1, notes });
+  const byDate = <T extends { date: string; symbol: string }>(a: T, b: T): number =>
+    a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol);
   return {
     added,
     duplicates,
+    updated,
     total: fills.length,
     symbols: [...new Set(incoming.map((f) => f.symbol))].sort(),
-    replaced: replaced.sort(
-      (a, b) => a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol),
-    ),
-    kept: kept.sort((a, b) => a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol)),
+    replaced: [...replaced.values()].sort(byDate),
+    kept: [...kept.values()].sort(byDate),
   };
 }
 
@@ -249,7 +451,7 @@ export function saveTripNote(dataDir: string, tripId: string, note: TripNote): T
   const parsed = tripNoteSchema.parse(note);
   const dir = journalDir(dataDir);
   mkdirSync(dir, { recursive: true });
-  const { notes } = loadJournal(dataDir);
+  const notes = loadNotes(dataDir);
   const clean: TripNote = {};
   if (parsed.setup !== undefined && parsed.setup.trim() !== "") clean.setup = parsed.setup.trim();
   const tags = (parsed.tags ?? []).map((t) => t.trim()).filter((t) => t !== "");
@@ -274,7 +476,7 @@ export function saveJournalSettings(
 ): JournalSettings {
   const dir = journalDir(dataDir);
   mkdirSync(dir, { recursive: true });
-  const { settings } = loadJournal(dataDir);
+  const settings = loadJournalSettings(dataDir);
   const next: JournalSettings = {
     ...settings,
     ...patch,
@@ -299,10 +501,10 @@ function windowsFor(
   fills: JournalFill[],
 ): Record<string, SessionWindow[]> {
   const traded = new Set(fills.map((f) => f.symbol));
-  const stamps = fills.map((f) => Date.parse(f.executedAt)).filter((t) => !Number.isNaN(t));
-  if (stamps.length === 0) return {};
-  const from = isoDay(Math.min(...stamps) - 7 * 86_400_000);
-  const to = isoDay(Math.max(...stamps) + 7 * 86_400_000);
+  const span = extent(fills.map((f) => Date.parse(f.executedAt)).filter((t) => !Number.isNaN(t)));
+  if (span === null) return {};
+  const from = isoDay(span.min - 7 * 86_400_000);
+  const to = isoDay(span.max + 7 * 86_400_000);
   const resolver = makeSessionResolver(config, dataDir);
   const out: Record<string, SessionWindow[]> = {};
   for (const symbol of config.symbols) {
@@ -313,28 +515,56 @@ function windowsFor(
 }
 
 /**
+ * Where a trade's bars are stored: its contract's own series (WIN~WINZ26)
+ * when the store keeps one for every contract the trade was executed in,
+ * else the symbol's rolled series (bars there are filtered by contract).
+ */
+function tradeSeries(store: Store, trip: JournalTrip): string[] {
+  const contracts = tradedContracts(trip);
+  if (contracts.length > 0) {
+    const names = [...new Set(contracts)].map((c) => contractSeriesName(trip.symbol, c));
+    if (names.every((n) => store.barTimeframes(n).length > 0)) return names;
+  }
+  return [trip.symbol];
+}
+
+/** Bar sizes stored for every one of the series, finest first. */
+function seriesTimeframes(store: Store, series: string[]): string[] {
+  const lists = series.map((n) => store.barTimeframes(n));
+  const first = lists[0] ?? [];
+  return first.filter((tf) => lists.every((l) => l.includes(tf)));
+}
+
+function seriesGlobs(store: Store, series: string[], tf: string, years: number[]): string[] {
+  return series.flatMap((n) => store.barPartitionGlobs(n, tf, years));
+}
+
+/**
  * Max adverse / favorable excursion per closed trade, in points per
- * contract, from the store's bars: one query per symbol. Trades on symbols
- * without bars keep null. A bar counts when it overlaps the holding period,
- * so the excursion can include price action inside the entry and exit bars
- * that happened just outside the trade: an upper bound at bar resolution.
+ * contract, from the store's bars: one query per symbol and contract
+ * series. Trades on symbols without bars keep null. A bar counts when it
+ * overlaps the holding period, so the excursion can include price action
+ * inside the entry and exit bars that happened just outside the trade: an
+ * upper bound at bar resolution, measured on the finest bar size covering
+ * the trade (excursionTf), whatever size the chart shows.
  */
 export async function enrichExcursions(
   store: Store,
   config: EdgeStatsConfig,
   trips: JournalTrip[],
 ): Promise<JournalTrip[]> {
-  const bySymbol = new Map<string, JournalTrip[]>();
+  const groups = new Map<string, { series: string[]; trips: JournalTrip[] }>();
   for (const t of trips) {
     if (t.status !== "closed" || t.exitTs === null) continue;
-    const cfg = config.symbols.find((s) => s.symbol === t.symbol);
-    if (!cfg) continue;
-    const list = bySymbol.get(t.symbol) ?? [];
-    list.push(t);
-    bySymbol.set(t.symbol, list);
+    if (!config.symbols.some((s) => s.symbol === t.symbol)) continue;
+    const series = tradeSeries(store, t);
+    const key = series.join(",");
+    const group = groups.get(key) ?? { series, trips: [] };
+    group.trips.push(t);
+    groups.set(key, group);
   }
   const extremes = new Map<string, { lo: number; hi: number; tf: string }>();
-  for (const [symbol, list] of bySymbol) {
+  for (const { series, trips: list } of groups.values()) {
     const years = new Set<number>();
     for (const t of list) {
       years.add(new Date(t.entryTs).getUTCFullYear());
@@ -342,10 +572,10 @@ export async function enrichExcursions(
     }
     // Finest bar size first: a trade measured on 1-minute bars is not
     // re-measured on 5-minute ones.
-    for (const tf of store.barTimeframes(symbol)) {
+    for (const tf of seriesTimeframes(store, series)) {
       const pending = list.filter((t) => !extremes.has(t.id));
       if (pending.length === 0) break;
-      const globs = store.barPartitionGlobs(symbol, tf, [...years]);
+      const globs = seriesGlobs(store, series, tf, [...years]);
       if (globs.length === 0) continue;
       const tfMs = tfMillis(tf);
       const values = pending
@@ -389,9 +619,7 @@ export async function enrichExcursions(
  */
 export function tradedContracts(trip: JournalTrip): string[] {
   const codes = trip.rawSymbols.map((s) => s.toUpperCase());
-  return codes.length > 0 && codes.every((c) => /^[A-Z]{3}[FGHJKMNQUVXZ]\d{2}$/.test(c))
-    ? codes
-    : [];
+  return codes.length > 0 && codes.every(isContractCode) ? codes : [];
 }
 
 function contractFilter(trip: JournalTrip): string {
@@ -400,7 +628,8 @@ function contractFilter(trip: JournalTrip): string {
   return `AND (contract IS NULL OR contract IN (${codes.map((c) => sqlStr(c)).join(", ")}))`;
 }
 
-function tfMillis(tf: string): number {
+/** A bar size in milliseconds (1m, 5m, 1h, 1d); 1 minute when unreadable. */
+export function tfMillis(tf: string): number {
   const m = /^(\d+)(m|h|d)$/.exec(tf);
   if (!m) return 60_000;
   const n = Number(m[1]);
@@ -425,6 +654,79 @@ export interface JournalViewOptions extends JournalFilter {
   groupBy?: JournalGroupBy;
 }
 
+/*
+  The trades, cached. Rebuilding them reads and validates every fill,
+  resolves the session calendar over the whole history and measures every
+  trade's excursions, about a second for two years of scalping, which the
+  dashboard paid on every chart switch. The cache holds while the journal
+  files, the configured symbols, the calendars and the stored bars are
+  unchanged; any change rebuilds the affected layer.
+*/
+interface TripsCache {
+  key: string;
+  trips: RoundTrip[];
+  settings: JournalSettings;
+  fills: number;
+}
+interface ExcursionCache {
+  key: string;
+  byId: Map<string, Pick<JournalTrip, "mae" | "mfe" | "excursionTf">>;
+}
+let tripsCache: TripsCache | null = null;
+let excursionCache: ExcursionCache | null = null;
+
+function tripsKey(dataDir: string, config: EdgeStatsConfig): string {
+  const dir = journalDir(dataDir);
+  return [
+    resolve(dataDir),
+    stamp(join(dir, "fills.json")),
+    stamp(join(dir, "settings.json")),
+    stamp(join(dataDir, "calendar")),
+    JSON.stringify(config.symbols),
+  ].join("|");
+}
+
+/** Every trade with its note and, given a store, its excursions. */
+async function journalTrips(
+  dataDir: string,
+  config: EdgeStatsConfig,
+  store: Store | null,
+): Promise<{ trips: JournalTrip[]; settings: JournalSettings; fills: number }> {
+  const key = tripsKey(dataDir, config);
+  let cached = tripsCache;
+  if (cached?.key !== key) {
+    const fills = loadFills(dataDir);
+    const settings = loadJournalSettings(dataDir);
+    const windows = windowsFor(config, dataDir, fills);
+    cached = {
+      key,
+      trips: buildRoundTrips(fills, settings, windows),
+      settings,
+      fills: fills.length,
+    };
+    tripsCache = cached;
+  }
+  let trips = withNotes(cached.trips, loadNotes(dataDir));
+  if (store) {
+    const xKey = `${key}|${resolve(store.dataDir)}|${store.barsVersion}`;
+    if (excursionCache?.key !== xKey) {
+      const measured = await enrichExcursions(store, config, trips);
+      excursionCache = {
+        key: xKey,
+        byId: new Map(
+          measured.map((t) => [t.id, { mae: t.mae, mfe: t.mfe, excursionTf: t.excursionTf }]),
+        ),
+      };
+    }
+    const byId = excursionCache.byId;
+    trips = trips.map((t) => {
+      const x = byId.get(t.id);
+      return x ? { ...t, ...x } : t;
+    });
+  }
+  return { trips, settings: cached.settings, fills: cached.fills };
+}
+
 /**
  * Everything the journal shows, from one read: trades (with notes, R and
  * excursions), the summary, equity curve, daily results and one breakdown.
@@ -437,10 +739,7 @@ export async function buildJournalView(
   store: Store | null,
   opts: JournalViewOptions = {},
 ): Promise<JournalView> {
-  const { fills, notes, settings } = loadJournal(dataDir);
-  const windows = windowsFor(config, dataDir, fills);
-  let all = withNotes(buildRoundTrips(fills, settings, windows), notes);
-  if (store) all = await enrichExcursions(store, config, all);
+  const { trips: all, settings, fills } = await journalTrips(dataDir, config, store);
   const trips = filterTrips(all, opts);
   const groupBy = opts.groupBy ?? "setup";
   return {
@@ -453,8 +752,20 @@ export async function buildJournalView(
     settings,
     symbols: [...new Set(all.map((t) => t.symbol))].sort(),
     setupsInUse: [...new Set(all.map(setupOf))].sort(),
-    fills: fills.length,
+    fills,
   };
+}
+
+/** One trade by id, with its note and excursions; null when there is none. */
+export async function findTrip(
+  dataDir: string,
+  config: EdgeStatsConfig,
+  store: Store | null,
+  tripId: string,
+): Promise<{ trip: JournalTrip; settings: JournalSettings } | null> {
+  const { trips, settings } = await journalTrips(dataDir, config, store);
+  const trip = trips.find((t) => t.id === tripId);
+  return trip ? { trip, settings } : null;
 }
 
 export interface TripBar {
@@ -493,7 +804,11 @@ export interface TripBarsResult {
   /** The requested span, UTC ms. */
   fromTs: number;
   toTs: number;
-  /** True when the span held more bars than are sent (the latest are dropped). */
+  /**
+   * True when the span held more bars than are sent: the bars sent are the
+   * ones ending at the trade (the trade always shows, with as much of the
+   * time before it as fits).
+   */
   truncated: boolean;
   tz: string;
   bars: TripBar[];
@@ -509,8 +824,13 @@ export interface TripBarsOptions {
 
 /** Sizes the chart always offers; stored sizes outside this list are added. */
 export const CHART_TIMEFRAMES = ["1m", "5m", "15m", "30m", "60m"] as const;
-const TRIP_MAX_BARS = 3_000;
-/** "trade" window: this many bars either side of the trade, at least 30 minutes. */
+/**
+ * Bars per chart. A week of WIN in 1 minute is about 2 800 (five sessions of
+ * 565); an SVG with more candles than the chart has pixels draws nothing
+ * more, it only gets slower. Past this the bars ending at the trade are kept.
+ */
+export const TRIP_MAX_BARS = 3_000;
+/** "trade" window: this many bars either side of the trade. */
 const TRIP_PAD_BARS = 40;
 
 function tripSpan(
@@ -520,22 +840,43 @@ function tripSpan(
   tz: string,
 ): { from: number; to: number } {
   const exit = trip.exitTs ?? trip.entryTs;
+  let from: number;
+  let to: number;
   if (window === "trade") {
-    const pad = Math.max(30 * 60_000, TRIP_PAD_BARS * tfMs);
-    return { from: trip.entryTs - pad, to: exit + pad };
+    const pad = TRIP_PAD_BARS * tfMs;
+    from = trip.entryTs - pad;
+    to = exit + pad;
+  } else {
+    const start = DateTime.fromMillis(trip.entryTs, { zone: tz }).startOf("day");
+    const end = DateTime.fromMillis(exit, { zone: tz }).endOf("day");
+    from = (window === "week" ? start.minus({ days: 6 }) : start).toMillis();
+    to = end.toMillis();
   }
-  const start = DateTime.fromMillis(trip.entryTs, { zone: tz }).startOf("day");
-  const end = DateTime.fromMillis(exit, { zone: tz }).endOf("day");
-  return {
-    from: (window === "week" ? start.minus({ days: 6 }) : start).toMillis(),
-    to: end.toMillis(),
-  };
+  // Whole buckets only: a 15-minute bar built from 1-minute bars at the edge
+  // of the span would otherwise miss the minutes before `from` (wrong open,
+  // volume) or after `to` (wrong close).
+  return { from: Math.floor(from / tfMs) * tfMs, to: Math.floor(to / tfMs) * tfMs + tfMs - 1 };
+}
+
+/**
+ * The bars to send when the span holds more than TRIP_MAX_BARS: the ones
+ * ending a few bars after the trade, so the trade is always drawn and the
+ * rest of the room goes to the time before it (what led to the trade).
+ */
+function keepAroundTrade<T extends Record<string, unknown>>(rows: T[], trip: JournalTrip): T[] {
+  if (rows.length <= TRIP_MAX_BARS) return rows;
+  const exit = trip.exitTs ?? trip.entryTs;
+  let exitIdx = rows.findIndex((r) => (asNum(r.ts) ?? 0) > exit);
+  if (exitIdx === -1) exitIdx = rows.length;
+  const end = Math.min(rows.length, exitIdx + TRIP_PAD_BARS);
+  const start = Math.max(0, end - TRIP_MAX_BARS);
+  return rows.slice(start, start + TRIP_MAX_BARS);
 }
 
 /**
  * The trade plus the market around it, for the trade chart, at any bar
  * size: a size imported as such is read directly; a coarser one is built
- * from the finest imported size that divides it (1m → 15m), so 15 and 60
+ * from the finer imported sizes that divide it (1m → 15m), so 15 and 60
  * minutes work with only 1-minute exports. Only bars of the contract the
  * trade was executed in are used. `timeframes` lists what the chart can
  * switch to for this trade.
@@ -547,10 +888,10 @@ export async function getTripBars(
   tripId: string,
   opts: TripBarsOptions = {},
 ): Promise<TripBarsResult | null> {
-  const view = await buildJournalView(dataDir, config, store);
-  const trip = view.trips.find((t) => t.id === tripId);
-  if (!trip) return null;
-  const tz = view.settings.timeZone;
+  const found = await findTrip(dataDir, config, store, tripId);
+  if (!found) return null;
+  const { trip } = found;
+  const tz = found.settings.timeZone;
   const window = opts.window ?? "trade";
   const empty = (note: string, tf = opts.tf ?? "1m"): TripBarsResult => {
     const span = tripSpan(trip, tfMillis(tf), window, tz);
@@ -576,14 +917,16 @@ export async function getTripBars(
       `${trip.symbol} is not a configured symbol, so there are no bars to draw. Import its bars (edgestats bars import) or add it to edge-stats.config.json.`,
     );
   }
+  const series = tradeSeries(store, trip);
 
   // Which stored sizes have bars during the trade itself.
   const holdFrom = trip.entryTs;
   const holdTo = trip.exitTs ?? trip.entryTs;
   const holdYears = [new Date(holdFrom).getUTCFullYear(), new Date(holdTo).getUTCFullYear()];
+  const stored = seriesTimeframes(store, series);
   const covering: string[] = [];
-  for (const size of store.barTimeframes(cfg.symbol)) {
-    const globs = store.barPartitionGlobs(cfg.symbol, size, holdYears);
+  for (const size of stored) {
+    const globs = seriesGlobs(store, series, size, holdYears);
     if (globs.length === 0) continue;
     const row = await store.one(`
       SELECT count(*) AS n
@@ -642,26 +985,24 @@ export async function getTripBars(
   ) {
     years.push(y);
   }
-  // Bars at this size as imported, plus the same size built from the finest
-  // imported size that divides it, bucket by bucket (imported wins): a week
-  // window can mix days exported in 5m with days only exported in 1m.
-  const stored = store.barTimeframes(cfg.symbol);
-  // Every finer imported size that divides this one, finest first.
+  // Bars at this size as imported, plus the same size built from every
+  // finer imported size that divides it, bucket by bucket (imported wins,
+  // then the finest): a week window can mix days exported in 5m with days
+  // only exported in 1m.
   const bases = stored.filter((s) => tfMillis(s) < tfMs && tfMs % tfMillis(s) === 0);
   const where = `ts >= ${sqlNum(span.from)} AND ts <= ${sqlNum(span.to)} ${contractFilter(trip)}`;
   const read = (size: string) =>
-    `read_parquet([${store
-      .barPartitionGlobs(cfg.symbol, size, years)
+    `read_parquet([${seriesGlobs(store, series, size, years)
       .map((g) => sqlPath(g))
       .join(", ")}], union_by_name = true)`;
   const parts: string[] = [];
-  if (stored.includes(tf) && store.barPartitionGlobs(cfg.symbol, tf, years).length > 0) {
+  if (stored.includes(tf) && seriesGlobs(store, series, tf, years).length > 0) {
     parts.push(
       `SELECT ts, open, high, low, close, volume, 0 AS pri FROM ${read(tf)} WHERE ${where}`,
     );
   }
   bases.forEach((base, k) => {
-    if (store.barPartitionGlobs(cfg.symbol, base, years).length === 0) return;
+    if (seriesGlobs(store, series, base, years).length === 0) return;
     parts.push(`SELECT (ts // ${tfMs}) * ${tfMs} AS ts,
                 arg_min(open, ts) AS open, max(high) AS high, min(low) AS low,
                 arg_max(close, ts) AS close, sum(volume) AS volume, ${k + 1} AS pri
@@ -675,8 +1016,8 @@ export async function getTripBars(
                  arg_min(low, pri) AS low, arg_min(close, pri) AS close,
                  arg_min(volume, pri) AS volume, min(pri) AS pri
           FROM (${parts.join(" UNION ALL ")})
-          GROUP BY ts ORDER BY ts LIMIT ${TRIP_MAX_BARS + 1}`);
-  const kept = rows.slice(0, TRIP_MAX_BARS);
+          GROUP BY ts ORDER BY ts`);
+  const kept = keepAroundTrade(rows, trip);
   const bars = kept.map((r) => ({
     ts: asNum(r.ts) ?? 0,
     open: asNum(r.open) ?? 0,
@@ -705,7 +1046,7 @@ export async function getTripBars(
     window,
     fromTs: span.from,
     toTs: span.to,
-    truncated: rows.length > TRIP_MAX_BARS,
+    truncated: rows.length > kept.length,
     tz,
     bars,
     note: bars.length === 0 ? `No ${tf} bars in this window.` : null,
@@ -722,7 +1063,8 @@ export async function refreshTradeTagsFromJournal(
   store: Store,
   config: EdgeStatsConfig,
 ): Promise<number | null> {
-  const { fills, settings } = loadJournal(store.dataDir);
+  const fills = loadFills(store.dataDir);
+  const settings = loadJournalSettings(store.dataDir);
   const windows = windowsFor(config, store.dataDir, fills);
   if (Object.keys(windows).length === 0) return null;
   const multipliers: Record<string, number> = {};
@@ -780,7 +1122,7 @@ export function checkReportedMultipliers(
   storeSymbols: Iterable<string>,
   map: Record<string, string> = {},
 ): MultiplierCheck[] {
-  const { settings } = loadJournal(dataDir);
+  const settings = loadJournalSettings(dataDir);
   const known = [...storeSymbols];
   const bySymbol = new Map<string, number[]>();
   for (const r of reported) {

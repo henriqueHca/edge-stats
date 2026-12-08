@@ -1,21 +1,25 @@
 /*
   `edgestats bars import <files...>`: bring in intraday bars exported from
-  Profit charts. Each export is checked and copied into
-  <dataDir>/imports/profit; every contract root it holds (WIN for WINZ26)
-  becomes a configured B3 symbol on the `profit` adapter if it is not one
-  yet; those symbols re-sync from the folder. The dashboard's upload calls
-  the same function. Afterwards the journal can draw your trades over
-  their bars and measure how far price went against and for you. Exports
-  of any intraday size work (1 and 5 minutes side by side); each size is
-  its own series and the journal reads the finest one covering a trade.
+  Profit charts. Each export is checked and copied into the profit import
+  folder (<dataDir>/imports/profit, or the symbol's adapterOptions.path);
+  every contract root it holds (WIN for WINZ26) becomes a configured B3
+  symbol on the `profit` adapter if it is not one yet; those symbols
+  re-sync from the folder. The dashboard's upload calls the same function.
+  Afterwards the journal can draw your trades over their bars and measure
+  how far price went against and for you. Exports of any intraday size work
+  (1 and 5 minutes side by side); each size is its own series. MAE/MFE are
+  measured on the finest size covering a trade; the chart shows the size
+  you pick.
 */
 import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { basename } from "node:path";
 import pc from "picocolors";
 import {
+  PROFIT_TZ,
   buildJournalView,
   isFuturesCode,
   parseConfig,
+  profitImportDir,
   saveProfitExport,
   syncSymbols,
   type SavedProfitExport,
@@ -56,6 +60,12 @@ export interface BarsImportResult {
   coverage: BarCoverage[];
 }
 
+/**
+ * A new B3 symbol for an imported root. Its tf is the finest bar size
+ * imported (queries and session features read the symbol at this size).
+ * The opening-range windows and initial balance are the engine's defaults
+ * (the same as configSchema's): 5 to 60 minutes, and the first hour.
+ */
 function symbolEntry(root: string, contract: string, tfMinutes: number): SymbolConfig {
   return {
     symbol: root,
@@ -69,34 +79,76 @@ function symbolEntry(root: string, contract: string, tfMinutes: number): SymbolC
   };
 }
 
-/** Add symbols to the config file on disk, keeping everything else as it is. */
-function addSymbolsToConfig(ctx: CliContext, entries: SymbolConfig[]): void {
-  const raw = JSON.parse(readFileSync(ctx.configPath, "utf8")) as { symbols?: unknown[] };
-  raw.symbols = [...(raw.symbols ?? []), ...entries];
+/**
+ * Add symbols to the config file on disk and set new tfs on existing ones,
+ * keeping everything else as it is.
+ */
+function updateConfig(ctx: CliContext, add: SymbolConfig[], tfs: Map<string, string>): void {
+  const raw = JSON.parse(readFileSync(ctx.configPath, "utf8")) as {
+    symbols?: { symbol?: unknown; tf?: unknown }[];
+  };
+  raw.symbols = [
+    ...(raw.symbols ?? []).map((s) =>
+      typeof s.symbol === "string" && tfs.has(s.symbol) ? { ...s, tf: tfs.get(s.symbol) } : s,
+    ),
+    ...add,
+  ];
   const tmp = `${ctx.configPath}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`);
   renameSync(tmp, ctx.configPath);
   ctx.config = parseConfig(raw, ctx.configPath).config;
 }
 
-export async function importBarFiles(
+function minutesOf(tf: string): number {
+  const m = /^(\d+)m$/.exec(tf);
+  return m ? Number(m[1]) : Number.POSITIVE_INFINITY;
+}
+
+/*
+  One import at a time: an upload while another is syncing would interleave
+  their rebuilds of the same symbol. Imports queue behind each other.
+*/
+let importQueue: Promise<unknown> = Promise.resolve();
+
+export function importBarFiles(
   ctx: CliContext,
   files: BarFile[],
   log: (msg: string) => void = () => {},
 ): Promise<BarsImportResult> {
+  const run = importQueue.then(() => importBarFilesNow(ctx, files, log));
+  importQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function importBarFilesNow(
+  ctx: CliContext,
+  files: BarFile[],
+  log: (msg: string) => void,
+): Promise<BarsImportResult> {
   const saved: SavedProfitExport[] = [];
   const errors: BarsImportResult["errors"] = [];
+  // A symbol configured with its own export folder gets its exports there.
+  const dirFor = (root: string): string => {
+    const own = ctx.config.symbols.find((s) => s.symbol === root && s.adapter === "profit");
+    const path = own?.adapterOptions.path;
+    return profitImportDir(ctx.dataDir, typeof path === "string" ? path : undefined);
+  };
   for (const f of files) {
     try {
-      saved.push(saveProfitExport(ctx.dataDir, f.name, f.bytes));
+      saved.push(saveProfitExport(ctx.dataDir, f.name, f.bytes, dirFor));
     } catch (err) {
       errors.push({ name: f.name, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
+  // Per root: the finest bar size among the files.
   const roots = new Map<string, SavedProfitExport>();
-  for (const s of saved) if (!roots.has(s.root)) roots.set(s.root, s);
+  for (const s of saved) {
+    const prev = roots.get(s.root);
+    if (!prev || s.tfMinutes < prev.tfMinutes) roots.set(s.root, s);
+  }
   const added: SymbolConfig[] = [];
+  const finer = new Map<string, string>();
   const conflicts = new Map<string, string>();
   const toSync: string[] = [];
   for (const [root, sample] of roots) {
@@ -110,10 +162,12 @@ export async function importBarFiles(
         `${root} is already configured on the '${existing.adapter}' adapter; the export was kept in imports/profit but not used`,
       );
     } else {
+      // A finer size than the symbol's tf: the symbol moves to it.
+      if (sample.tfMinutes < minutesOf(existing.tf)) finer.set(root, `${sample.tfMinutes}m`);
       toSync.push(root);
     }
   }
-  if (added.length > 0) addSymbolsToConfig(ctx, added);
+  if (added.length > 0 || finer.size > 0) updateConfig(ctx, added, finer);
 
   const symbols: BarSymbolResult[] = [];
   if (toSync.length > 0) {
@@ -125,7 +179,7 @@ export async function importBarFiles(
       );
       const day = (v: unknown): string | null =>
         typeof v === "number" || typeof v === "bigint"
-          ? new Date(Number(v)).toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" })
+          ? new Date(Number(v)).toLocaleDateString("sv-SE", { timeZone: PROFIT_TZ })
           : null;
       const order = ctx.store.barTimeframes(s.symbol);
       symbols.push({
@@ -168,8 +222,9 @@ export async function runBarsImport(ctx: CliContext, paths: string[]): Promise<v
   const result = await importBarFiles(ctx, files, (msg) => console.log(pc.dim(msg)));
   for (const f of result.files) {
     console.log(
-      `${pc.bold(f.contract)}  ${f.bars} bars of ${f.tfMinutes} min · ${f.from} → ${f.to}${f.added ? "" : pc.dim(" (already imported)")}`,
+      `${pc.bold(f.contract)}  ${f.bars} bars of ${f.tfMinutes} min · ${f.from} → ${f.to}${f.added ? "" : pc.dim(" (already imported)")}${f.superseded > 0 ? pc.dim(` · replaces ${f.superseded} earlier export(s)`) : ""}`,
     );
+    for (const w of f.warnings) console.log(pc.yellow(`  ${w}`));
   }
   for (const e of result.errors) console.log(pc.red(`${e.name}: ${e.error}`));
   for (const s of result.symbols) {

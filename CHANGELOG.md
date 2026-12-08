@@ -6,6 +6,55 @@ uses [semantic versioning](https://semver.org/).
 
 ## Unreleased
 
+### Security
+
+- `edgestats serve`: every API request must be addressed to a local host
+  name (stops DNS-rebinding pages from reading the journal; reads are open
+  when `serve.host` is a wildcard address). CORS matches the exact host
+  name (`localhost.example.com` is no longer localhost). Writes take only
+  JSON from a localhost page; request bodies are capped (1 MB; uploads
+  20 MB per statement, 20 bar files of 20 MB); unexpected errors no longer
+  echo paths to the client.
+- Symbols name folders on disk, so config symbols are now 1-40 letters,
+  digits, `.`, `_` or `-` (no path separators, nothing DuckDB would
+  percent-encode); Profit exports must carry an asset code. A crafted
+  export could previously write or delete bars outside the symbol's
+  folder.
+
+### Fixed
+
+- Journal imports reconcile two kinds of export trade by trade instead of
+  day by day: a midday order list and an evening operations report of the
+  same day now add up instead of one dropping the other's trades. Notes of
+  a replaced trade move to the trade replacing it. An order exported
+  partially filled and again complete (same `ClOrdID`) counts once.
+- Profit bars: a sync that fails half way keeps the symbol's previous bars
+  (staged rebuild); each contract is also stored as its own series, so a
+  trade in the less traded contract of a roll week keeps its bars and
+  MAE/MFE; the bar size of a thin export no longer reads as 2 or 3
+  minutes; exports covered by a newer one are pruned; the symbol's `tf`
+  follows the finest size imported; a file without the contracts column
+  warns. Bar years are partitioned in UTC.
+- Journal trade chart: the trade window aligns to the bar size; a window
+  over the bar limit shows the bars ending just after the trade (it showed
+  the start of the window, often without the trade); the toolbar marks and
+  steps from the size asked for while it loads; switching trades no longer
+  draws a trade over the previous one's bars.
+- Journal page: stop, point value and cost fields take a decimal comma
+  (`87,5`), and invalid values are flagged instead of saved as blank;
+  server messages are shown in Portuguese; a bars upload with every file
+  refused shows the per-file report; note and tag limits are shown.
+- CLI: a DuckDB lock (another process holds the store) says what to do;
+  `--tz` is checked; `--mult` explains that the value must be above 0.
+
+### Performance
+
+- Journal round trips and excursions are cached between requests (keyed on
+  the journal files, settings, calendar and bars), Profit exports are
+  parsed once per file version, and the page formats numbers and dates with
+  shared formatters, shows the trade table 200 rows at a time and redraws
+  only the hover overlay when the pointer moves over the chart.
+
 ### Added
 
 - Journal trade chart: switch the bar size (1, 5, 15, 30, 60 minutes and any

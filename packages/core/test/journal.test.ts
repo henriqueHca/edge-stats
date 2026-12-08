@@ -511,15 +511,16 @@ describe("the same day from two kinds of export", () => {
     f("sell", 1, 105, "2025-12-04T13:10:00.100Z"),
   ]);
 
-  it("lets an order list replace a report's day", () => {
+  it("lets an order list replace a report's trades, moving their notes", () => {
     const dir = mkdtempSync(join(tmpdir(), "edge-stats-overlap-"));
     importJournalFills(dir, report, { layout: "round-trips" });
     saveTripNote(dir, report[0]!.id, { setup: "Rompimento" });
     const r = importJournalFills(dir, [...orders, ...otherDay], { layout: "fills" });
     expect(r).toMatchObject({ added: 4, total: 4, kept: [] });
     expect(r.replaced).toEqual([
-      { symbol: "WIN", date: "2025-12-03", removed: 2, added: 2, notesLost: 1 },
+      { symbol: "WIN", date: "2025-12-03", removed: 2, added: 2, notesMoved: 1, notesLost: 0 },
     ]);
+    expect(loadJournal(dir).notes[orders[0]!.id]?.setup).toBe("Rompimento");
     expect(loadJournal(dir).fills.map((x) => x.layout)).toEqual([
       "fills",
       "fills",
@@ -537,5 +538,96 @@ describe("the same day from two kinds of export", () => {
     // the same file again is plain deduplication, not a conflict
     const again = importJournalFills(dir, orders, { layout: "fills" });
     expect(again).toMatchObject({ added: 0, duplicates: 2, replaced: [], kept: [] });
+  });
+
+  // A midday order list (the morning's trade) and the evening's report (the
+  // whole day): the report's afternoon trade is not in the order list.
+  const afternoonReport = fills([
+    f("buy", 1, 100, "2025-12-03T13:00:00Z"),
+    f("sell", 1, 110, "2025-12-03T13:30:00Z"),
+    f("sell", 2, 120, "2025-12-03T17:58:00Z"),
+    f("buy", 2, 115, "2025-12-03T18:20:00Z"),
+  ]);
+
+  it("keeps the report's trades a midday order list does not cover", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-overlap-"));
+    importJournalFills(dir, orders, { layout: "fills" });
+    const r = importJournalFills(dir, afternoonReport, { layout: "round-trips" });
+    expect(r).toMatchObject({ added: 2, total: 4, replaced: [] });
+    expect(r.kept).toEqual([{ symbol: "WIN", date: "2025-12-03", skipped: 2 }]);
+    expect(loadJournal(dir).fills.map((x) => [x.side, x.layout])).toEqual([
+      ["buy", "fills"],
+      ["sell", "fills"],
+      ["sell", "round-trips"],
+      ["buy", "round-trips"],
+    ]);
+  });
+
+  it("replaces only the report trades a later order list covers, in either order", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-overlap-"));
+    importJournalFills(dir, afternoonReport, { layout: "round-trips" });
+    saveTripNote(dir, afternoonReport[2]!.id, { notes: "tarde" });
+    const r = importJournalFills(dir, orders, { layout: "fills" });
+    expect(r).toMatchObject({ added: 2, total: 4, kept: [] });
+    expect(r.replaced).toEqual([
+      { symbol: "WIN", date: "2025-12-03", removed: 2, added: 2, notesMoved: 0, notesLost: 0 },
+    ]);
+    // the afternoon trade and its note are untouched
+    expect(loadJournal(dir).notes[afternoonReport[2]!.id]?.notes).toBe("tarde");
+  });
+
+  it("merges two exports of the same kind with no fill in common", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-overlap-"));
+    const morning = fills([
+      f("buy", 1, 100, "2025-12-03T13:00:12Z"),
+      f("sell", 1, 110, "2025-12-03T13:30:41Z"),
+    ]);
+    const afternoon = fills([
+      f("sell", 1, 120, "2025-12-03T17:00:00Z"),
+      f("buy", 1, 118, "2025-12-03T17:20:00Z"),
+    ]);
+    importJournalFills(dir, morning, { layout: "fills" });
+    const r = importJournalFills(dir, afternoon, { layout: "fills" });
+    expect(r).toMatchObject({ added: 2, total: 4, replaced: [], kept: [] });
+  });
+});
+
+describe("order lists exported twice", () => {
+  // Profit order list rows: the same order (ClOrdID) is partially executed in
+  // the first export and complete in the second.
+  const order = (
+    id: string,
+    side: "buy" | "sell",
+    quantity: number,
+    price: number,
+    executedAt: string,
+  ): TradeFill => ({ ...f(side, quantity, price, executedAt), orderId: `0000000:${id}` });
+
+  it("counts a partially executed order once, with its final quantity", () => {
+    const dir = mkdtempSync(join(tmpdir(), "edge-stats-orders-"));
+    const first = fills([
+      order("O1", "buy", 2, 100, "2025-12-03T13:01:00Z"),
+      order("O2", "sell", 1, 110, "2025-12-03T13:06:00Z"),
+    ]);
+    const second = fills([
+      order("O1", "buy", 2, 100, "2025-12-03T13:01:00Z"),
+      order("O2", "sell", 2, 109.5, "2025-12-03T13:09:00Z"),
+    ]);
+    importJournalFills(dir, first, { layout: "fills" });
+    const r = importJournalFills(dir, second, { layout: "fills" });
+    expect(r).toMatchObject({ added: 0, updated: 1, duplicates: 1, total: 2 });
+    const stored = loadJournal(dir).fills;
+    expect(stored.map((x) => [x.side, x.quantity, x.price])).toEqual([
+      ["buy", 2, 100],
+      ["sell", 2, 109.5],
+    ]);
+    // the order keeps its first id, so a note on its trade stays
+    expect(stored[1]!.id).toBe(first[1]!.id);
+    // the older export again changes nothing
+    expect(importJournalFills(dir, first, { layout: "fills" })).toMatchObject({
+      added: 0,
+      updated: 0,
+      total: 2,
+    });
   });
 });

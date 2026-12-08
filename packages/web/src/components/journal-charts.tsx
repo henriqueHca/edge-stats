@@ -4,23 +4,57 @@
   every fill marked. Gains and losses are told apart by sign and position
   as well as by hue, and every chart has a text summary next to it.
 */
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { DayResult, EquityPoint, TripBar, JournalTrip } from "../lib/api";
+
+// Formatters are built once: a table of a few thousand trades or a chart
+// of a few thousand candles formats tens of thousands of values.
+const MONEY = new Intl.NumberFormat("pt-BR", {
+  style: "currency",
+  currency: "BRL",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const PRICE = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 2 });
+const INTEGER = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 0 });
 
 export function fmtMoney(x: number | null, signed = false): string {
   if (x === null) return "—";
-  const s = x.toLocaleString("pt-BR", {
-    style: "currency",
-    currency: "BRL",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  const s = MONEY.format(x);
   return signed && x > 0 ? `+${s}` : s;
 }
 
 export function fmtPrice(x: number | null): string {
   if (x === null) return "—";
-  return x.toLocaleString("pt-BR", { maximumFractionDigits: 2 });
+  return PRICE.format(x);
+}
+
+/** Smallest and largest of many values (Math.min(...xs) overflows the stack on big arrays). */
+function bounds(values: Iterable<number>): { lo: number; hi: number } {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of values) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return { lo, hi };
+}
+
+const dateTimeFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** A cached Intl.DateTimeFormat per locale, time zone and options. */
+export function dateFormat(
+  locale: string,
+  timeZone: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const key = `${locale}|${timeZone}|${JSON.stringify(options)}`;
+  let f = dateTimeFormats.get(key);
+  if (!f) {
+    f = new Intl.DateTimeFormat(locale, { ...options, timeZone });
+    dateTimeFormats.set(key, f);
+  }
+  return f;
 }
 
 export function moneyTone(x: number | null): string {
@@ -32,8 +66,7 @@ export function moneyTone(x: number | null): string {
 export function EquityChart({ points }: { points: EquityPoint[] }) {
   if (points.length === 0) return null;
   const values = [0, ...points.map((p) => p.equity)];
-  const lo = Math.min(...values);
-  const hi = Math.max(...values);
+  const { lo, hi } = bounds(values);
   const span = hi - lo || 1;
   const W = 100;
   const H = 40;
@@ -89,7 +122,7 @@ export function EquityChart({ points }: { points: EquityPoint[] }) {
 /** Net result per trading day: bars above the line are gains, below are losses. */
 export function DailyBars({ days }: { days: DayResult[] }) {
   if (days.length === 0) return null;
-  const max = Math.max(...days.map((d) => Math.abs(d.net)), 1);
+  const max = Math.max(bounds(days.map((d) => Math.abs(d.net))).hi, 1);
   const W = Math.max(days.length * 6, 100);
   const H = 40;
   const mid = H / 2;
@@ -136,25 +169,16 @@ export function DailyBars({ days }: { days: DayResult[] }) {
   );
 }
 
-function clock(ms: number, tz: string): string {
-  return new Intl.DateTimeFormat("pt-BR", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: tz,
-  }).format(new Date(ms));
+export function clock(ms: number, tz: string): string {
+  return dateFormat("pt-BR", tz, { hour: "2-digit", minute: "2-digit", hour12: false }).format(ms);
 }
 
 function dayLabel(ms: number, tz: string): string {
-  return new Intl.DateTimeFormat("pt-BR", {
-    day: "2-digit",
-    month: "2-digit",
-    timeZone: tz,
-  }).format(new Date(ms));
+  return dateFormat("pt-BR", tz, { day: "2-digit", month: "2-digit" }).format(ms);
 }
 
 function localDay(ms: number, tz: string): string {
-  return new Intl.DateTimeFormat("sv-SE", { timeZone: tz }).format(new Date(ms));
+  return dateFormat("sv-SE", tz, {}).format(ms);
 }
 
 /** 1m → 60 000, 5m → 300 000, 1h → 3 600 000. */
@@ -201,6 +225,11 @@ export interface TradeChartLevels {
  * while in the trade (MAE / MFE) and at the planned stop when the note has
  * one; a marker at every fill (▲ buy below its price, ▼ sell above it).
  * Hovering shows the bar under the pointer.
+ *
+ * MAE and MFE come from the server, measured on the finest candles stored
+ * for the trade (trip.excursionTf), not on the candles drawn here. They are
+ * an upper bound: a candle that holds the entry or the exit counts whole,
+ * so price from just before the entry or after the exit can be in them.
  */
 export function TradeChart({
   bars,
@@ -216,7 +245,70 @@ export function TradeChart({
   levels?: TradeChartLevels;
 }) {
   const [hover, setHover] = useState<number | null>(null);
-  if (bars.length === 0) return null;
+  const stopPoints = levels.stopPoints ?? null;
+  // Everything but the hover line is drawn once per data change: moving the
+  // pointer over a few thousand candles redraws only the overlay.
+  const chart = useMemo(
+    () => (bars.length === 0 ? null : drawTrade(bars, trip, tz, tf, stopPoints)),
+    [bars, trip, tz, tf, stopPoints],
+  );
+  if (chart === null) return null;
+  const { W, H, padL, padT, plotW, step, volTop, volH, xi } = chart;
+
+  const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const vx = ((e.clientX - rect.left) / rect.width) * W;
+    const i = Math.floor((vx - padL) / step);
+    setHover(i >= 0 && i < bars.length ? i : null);
+  };
+  const hb = hover !== null ? bars[hover] : undefined;
+
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="block w-full touch-none font-mono"
+      role="img"
+      aria-label={`gráfico do trade ${trip.id} em candles de ${tfLabel(tf)}`}
+      onMouseMove={onMove}
+      onMouseLeave={() => setHover(null)}
+    >
+      {chart.layer}
+      {hb && hover !== null ? (
+        <g pointerEvents="none">
+          <line
+            x1={xi(hover)}
+            x2={xi(hover)}
+            y1={padT}
+            y2={volTop + volH}
+            stroke="var(--muted-foreground)"
+            strokeWidth="0.75"
+            strokeDasharray="2 2"
+          />
+          <rect
+            x={padL + 2}
+            y={padT - 14}
+            width={plotW - 4}
+            height={14}
+            fill="var(--background)"
+            opacity="0.85"
+          />
+          <text x={padL + 6} y={padT - 4} fontSize="10" fill="var(--foreground)">
+            {`${dayLabel(hb.ts, tz)} ${clock(hb.ts, tz)} · A ${fmtPrice(hb.open)} · M ${fmtPrice(hb.high)} · m ${fmtPrice(hb.low)} · F ${fmtPrice(hb.close)} · ${(hb.close - hb.open >= 0 ? "+" : "") + fmtPrice(hb.close - hb.open)} · vol ${INTEGER.format(hb.volume)}`}
+          </text>
+        </g>
+      ) : null}
+    </svg>
+  );
+}
+
+/** The trade chart's geometry and its static layer (everything but the hover overlay). */
+function drawTrade(
+  bars: TripBar[],
+  trip: JournalTrip,
+  tz: string,
+  tf: string,
+  stopPoints: number | null,
+) {
   const tfMs = tfToMs(tf);
   const W = 760;
   const padL = 64;
@@ -232,17 +324,16 @@ export function TradeChart({
   const dir = trip.direction === "long" ? 1 : -1;
   const maePrice = trip.mae !== null ? trip.avgEntry - dir * trip.mae : null;
   const mfePrice = trip.mfe !== null ? trip.avgEntry + dir * trip.mfe : null;
-  const stopPrice =
-    levels.stopPoints !== undefined && levels.stopPoints !== null && levels.stopPoints > 0
-      ? trip.avgEntry - dir * levels.stopPoints
-      : null;
-  const prices = [
-    ...bars.flatMap((b) => [b.high, b.low]),
-    ...trip.legs.map((l) => l.price),
-    ...(stopPrice !== null ? [stopPrice] : []),
-  ];
-  const lo = Math.min(...prices);
-  const hi = Math.max(...prices);
+  const stopPrice = stopPoints !== null && stopPoints > 0 ? trip.avgEntry - dir * stopPoints : null;
+  function* prices() {
+    for (const b of bars) {
+      yield b.high;
+      yield b.low;
+    }
+    for (const l of trip.legs) yield l.price;
+    if (stopPrice !== null) yield stopPrice;
+  }
+  const { lo, hi } = bounds(prices());
   const margin = (hi - lo || 1) * 0.04;
   const pLo = lo - margin;
   const span = hi - lo + 2 * margin || 1;
@@ -257,21 +348,22 @@ export function TradeChart({
     return Math.min(padL + (i + frac) * step, W - padR);
   };
   const bw = Math.max(step * 0.65, 1);
-  const maxVol = Math.max(...bars.map((b) => b.volume), 1);
+  const maxVol = Math.max(bounds(bars.map((b) => b.volume)).hi, 1);
   const volTop = padT + priceH + gap;
-  const multiDay = localDay(bars[0]!.ts, tz) !== localDay(bars.at(-1)!.ts, tz);
 
   // Day boundaries and time ticks (about 6, never crowded).
+  const days = bars.map((b) => localDay(b.ts, tz));
+  const multiDay = days[0] !== days.at(-1);
   const dayStarts: number[] = [];
   for (let i = 1; i < bars.length; i += 1) {
-    if (localDay(bars[i]!.ts, tz) !== localDay(bars[i - 1]!.ts, tz)) dayStarts.push(i);
+    if (days[i] !== days[i - 1]) dayStarts.push(i);
   }
   const tickEvery = Math.max(1, Math.round(bars.length / 6));
   const ticks: number[] = [];
   for (let i = 0; i < bars.length; i += tickEvery) ticks.push(i);
 
   const priceTicks = 5;
-  const decimals = span > 50 ? 0 : 2;
+  const tickFormat = span > 50 ? INTEGER : PRICE;
   // Horizontal levels: the line sits at its price; its label is nudged so
   // labels on the same side never overlap.
   type Level = { p: number; color: string; label: string; dash: string; side: "left" | "right" };
@@ -330,32 +422,18 @@ export function TradeChart({
     }
   }
 
-  const onMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const vx = ((e.clientX - rect.left) / rect.width) * W;
-    const i = Math.floor((vx - padL) / step);
-    setHover(i >= 0 && i < bars.length ? i : null);
-  };
-  const hb = hover !== null ? bars[hover] : undefined;
   const entryX = xt(trip.entryTs);
   const exitX = xt(trip.exitTs ?? bars.at(-1)!.ts + tfMs);
 
-  return (
-    <svg
-      viewBox={`0 0 ${W} ${H}`}
-      className="block w-full touch-none font-mono"
-      role="img"
-      aria-label={`gráfico do trade ${trip.id} em candles de ${tfLabel(tf)}`}
-      onMouseMove={onMove}
-      onMouseLeave={() => setHover(null)}
-    >
+  const layer = (
+    <>
       {Array.from({ length: priceTicks + 1 }, (_, i) => {
         const p = pLo + (span * i) / priceTicks;
         return (
           <g key={`p${i}`}>
             <line x1={padL} x2={W - padR} y1={y(p)} y2={y(p)} stroke="var(--chart-track)" />
             <text x={padL - 6} y={y(p) + 3} textAnchor="end" fontSize="9.5" fill="var(--faint)">
-              {p.toLocaleString("pt-BR", { maximumFractionDigits: decimals })}
+              {tickFormat.format(p)}
             </text>
           </g>
         );
@@ -471,30 +549,7 @@ export function TradeChart({
           </g>
         );
       })}
-      {hb && hover !== null ? (
-        <g pointerEvents="none">
-          <line
-            x1={xi(hover)}
-            x2={xi(hover)}
-            y1={padT}
-            y2={volTop + volH}
-            stroke="var(--muted-foreground)"
-            strokeWidth="0.75"
-            strokeDasharray="2 2"
-          />
-          <rect
-            x={padL + 2}
-            y={padT - 14}
-            width={plotW - 4}
-            height={14}
-            fill="var(--background)"
-            opacity="0.85"
-          />
-          <text x={padL + 6} y={padT - 4} fontSize="10" fill="var(--foreground)">
-            {`${dayLabel(hb.ts, tz)} ${clock(hb.ts, tz)} · A ${fmtPrice(hb.open)} · M ${fmtPrice(hb.high)} · m ${fmtPrice(hb.low)} · F ${fmtPrice(hb.close)} · ${(hb.close - hb.open >= 0 ? "+" : "") + fmtPrice(hb.close - hb.open)} · vol ${hb.volume.toLocaleString("pt-BR")}`}
-          </text>
-        </g>
-      ) : null}
-    </svg>
+    </>
   );
+  return { W, H, padL, padT, plotW, step, volTop, volH, xi, layer };
 }

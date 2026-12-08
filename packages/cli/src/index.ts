@@ -367,6 +367,15 @@ bars
     }
   });
 
+/** Fails on a zone name Intl does not know (a typo would shift every trade's hours). */
+function checkZone(zone: string): void {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+  } catch {
+    fail(`--tz: unknown time zone '${zone}' (use an IANA name like America/Sao_Paulo)`);
+  }
+}
+
 const journal = program
   .command("journal")
   .description("trade journal: your round trips, results, setups and notes");
@@ -390,6 +399,7 @@ journal
         if (opts.decimal !== undefined && opts.decimal !== "," && opts.decimal !== ".") {
           fail("--decimal wants , or .");
         }
+        if (opts.tz !== undefined) checkZone(opts.tz);
         await runJournalImport(ctx, {
           file,
           map,
@@ -506,19 +516,22 @@ journal
   .action(async (opts: { mult: string[]; fee: string[]; tz?: string }) => {
     const ctx = await openContext(dirOpt());
     try {
-      const toNums = (pairs: string[], flag: string, min: number) => {
+      const toNums = (pairs: string[], flag: string, positive: boolean) => {
         const out: Record<string, number> = {};
         for (const [k, v] of pairs.map(splitPair)) {
           const n = Number(v);
-          if (!Number.isFinite(n) || n < min)
-            fail(`${flag} wants SYM=number ≥ ${min}, got '${k}=${v}'`);
+          if (!Number.isFinite(n) || (positive ? n <= 0 : n < 0))
+            fail(
+              `${flag} wants SYM=${positive ? "a number above 0" : "a number, 0 or more"} (decimal point, e.g. WIN=0.2), got '${k}=${v}'`,
+            );
           out[k.toUpperCase()] = n;
         }
         return out;
       };
+      if (opts.tz !== undefined) checkZone(opts.tz);
       runJournalConfig(ctx, {
-        mult: toNums(opts.mult, "--mult", Number.MIN_VALUE),
-        fee: toNums(opts.fee, "--fee", 0),
+        mult: toNums(opts.mult, "--mult", true),
+        fee: toNums(opts.fee, "--fee", false),
         ...(opts.tz !== undefined ? { timeZone: opts.tz } : {}),
       });
     } catch (err) {

@@ -157,6 +157,9 @@ const ALIASES = {
   ],
   date: ["data", "data execucao", "data do negocio", "data negocio", "data pregao", "date"],
   time: ["hora", "horario", "hora execucao"],
+  // Order lists: the order's id and account, so a re-export recognizes it.
+  orderId: ["clordid", "id ordem", "id da ordem", "numero ordem", "order id", "orderid"],
+  account: ["conta", "account"],
   // Round-trip layout.
   entryTime: [
     "abertura",
@@ -454,6 +457,8 @@ function layoutFor(headers: string[]): Layout | null {
       dateTime: col("dateTime"),
       date: col("date"),
       time: col("time"),
+      orderId: col("orderId"),
+      account: col("account"),
     },
   };
 }
@@ -487,6 +492,13 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
     }
   }
   if (!layout || headerIdx === -1) {
+    const firstLine = nonEmpty[0] ?? "";
+    if (/^[A-Za-z0-9$]+;\d{2}\/\d{2}\/\d{4};\d{1,2}:\d{2}/.test(firstLine.trim())) {
+      throw new Error(
+        "this is a Profit chart export (bars), not a statement: import it with the bars import " +
+          "(edgestats bars import, or the dashboard's bars button)",
+      );
+    }
     throw new Error(
       "no header found: a fills file needs symbol, side, quantity and price columns " +
         "(e.g. Ativo; C/V; Qtd; Preço; Data/Hora); a round-trip file needs symbol, entry and exit " +
@@ -554,6 +566,8 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
         skip(`timestamp '${stamp ?? ""}' not recognized`);
         continue;
       }
+      const order = at(cells, c.orderId)?.trim() ?? "";
+      const account = at(cells, c.account)?.trim() ?? "";
       fills.push({
         symbol,
         side,
@@ -561,6 +575,7 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
         price,
         ...(fee > 0 ? { fee } : {}),
         executedAt,
+        ...(order !== "" ? { orderId: account !== "" ? `${account}:${order}` : order } : {}),
       });
       continue;
     }

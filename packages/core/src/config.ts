@@ -19,8 +19,29 @@ export type SessionDef = z.infer<typeof sessionDefSchema>;
 export const exchangeSchema = z.enum(["NYSE", "CME", "B3", "CRYPTO", "FX"]);
 export type Exchange = z.infer<typeof exchangeSchema>;
 
+/*
+  A symbol names a folder on disk (bars/symbol=X), so it is held to the
+  characters DuckDB writes into a hive partition name unescaped: letters,
+  digits, '.', '_' and '-', starting with a letter or digit. That rules out
+  path separators and '..' (a symbol can never climb out of bars/) and any
+  character DuckDB would percent-encode (the folder would no longer be
+  found under the symbol's name). '~' is also unescaped but reserved: the
+  store names a symbol's per-contract series SYMBOL~CONTRACT (WIN~WINZ26).
+*/
+export const SYMBOL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+/** A stored bar series: a symbol, or a symbol's contract (WIN~WINZ26). */
+export const BAR_SERIES_NAME =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}(?:~[A-Za-z0-9][A-Za-z0-9._-]{0,39})?$/;
+
+export const symbolNameSchema = z
+  .string()
+  .regex(
+    SYMBOL_NAME,
+    "a symbol is 1-40 letters, digits, '.', '_' or '-', starting with a letter or digit",
+  );
+
 export const symbolConfigSchema = z.object({
-  symbol: z.string().min(1),
+  symbol: symbolNameSchema,
   adapter: z.string().min(1),
   assetClass: z.enum(["equity", "future", "crypto", "forex"]),
   /** Which holiday/session calendar to use. Defaults by asset class. */

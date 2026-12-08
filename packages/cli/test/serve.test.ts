@@ -251,8 +251,8 @@ describe("trade journal API", () => {
 
     const bars = await getJson<TripBarsResult>(`/api/journal/trips/${trip.id}/bars`);
     expect(bars.status).toBe(200);
-    // 40 bars (40 minutes) before a fill at hh:mm:30 → the first whole bar is 39 minutes before the entry bar.
-    expect(bars.body.bars[0]!.ts).toBe(Number(entry.ts) - 39 * 60_000);
+    // 40 bars (40 minutes) before a fill at hh:mm:30, widened to whole bars → 40 bars before the entry bar.
+    expect(bars.body.bars[0]!.ts).toBe(Number(entry.ts) - 40 * 60_000);
     expect(bars.body).toMatchObject({ tf: "1m", source: "stored", window: "trade" });
     expect(bars.body.bars.length).toBeGreaterThan(80);
 
@@ -310,5 +310,58 @@ describe("trade journal API", () => {
       },
     );
     expect(local.status).toBe(200);
+  });
+
+  it("guards every API write the same way, the bars import included", async () => {
+    const files = [{ name: "x.csv", base64: Buffer.from("x").toString("base64") }];
+    const asText = await send(
+      "POST",
+      "/api/bars/import",
+      { files },
+      {
+        "content-type": "text/plain",
+      },
+    );
+    expect(asText.status).toBe(415);
+    for (const origin of ["https://evil.example", "http://localhost.evil.example", "null"]) {
+      const foreign = await send(
+        "POST",
+        "/api/bars/import",
+        { files },
+        {
+          "content-type": "application/json",
+          origin,
+        },
+      );
+      expect(foreign.status).toBe(403);
+    }
+    const rebinding = await app.request("http://evil.example/api/bars/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ files }),
+    });
+    expect(rebinding.status).toBe(403);
+  });
+
+  it("answers reads only on a local host name and shares them only with a localhost page", async () => {
+    const rebinding = await app.request("http://evil.example/api/journal");
+    expect(rebinding.status).toBe(403);
+    for (const origin of ["http://localhost.evil.example", "http://127.0.0.1.nip.io"]) {
+      const res = await app.request("/api/journal", { headers: { origin } });
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    }
+    const local = await app.request("/api/journal", {
+      headers: { origin: "http://localhost:5173" },
+    });
+    expect(local.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+  });
+
+  it("refuses a request body over the limit before reading it", async () => {
+    const res = await app.request("/api/journal/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json", "content-length": String(5_000_000) },
+      body: JSON.stringify({ tags: ["x".repeat(5_000_000)] }),
+    });
+    expect(res.status).toBe(413);
   });
 });

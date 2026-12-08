@@ -39,3 +39,18 @@ export function round(v: number, places = 4): number {
   const f = 10 ** places;
   return Math.round(v * f) / f;
 }
+
+/**
+ * Smallest and largest of a list without spreading it into Math.min/max:
+ * a spread passes every value as an argument, and past ~125 000 values
+ * (a few years of scalping fills) that overflows the call stack.
+ */
+export function extent(values: Iterable<number>): { min: number; max: number } | null {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const v of values) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return min === Number.POSITIVE_INFINITY ? null : { min, max };
+}

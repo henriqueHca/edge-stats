@@ -13,6 +13,7 @@ import {
   decodeStatement,
   importJournalFills,
   loadJournal,
+  NO_SETUP,
   parseFillsCsv,
   refreshTradeTagsFromJournal,
   saveJournalSettings,
@@ -184,7 +185,7 @@ export async function runJournalList(
   );
   for (const t of trips) {
     console.log(
-      `${t.id.slice(0, 8).padEnd(10)}${t.tradeDate.padEnd(12)}${t.symbol.padEnd(6)}${(t.direction === "long" ? "long" : "short").padEnd(7)}${String(t.quantity).padStart(4)}  ${localTime(t.entryAt, tz).padStart(6)}–${localTime(t.exitAt, tz).padEnd(6)}${num(t.avgEntry).padStart(11)}${num(t.avgExit).padStart(11)}${num(t.points, 1).padStart(8)}${money(t.netPnl, 12)}  ${setupOf(t) === "(sem setup)" ? pc.dim("—") : setupOf(t)}${noteMarker(t)}`,
+      `${t.id.slice(0, 8).padEnd(10)}${t.tradeDate.padEnd(12)}${t.symbol.padEnd(6)}${(t.direction === "long" ? "long" : "short").padEnd(7)}${String(t.quantity).padStart(4)}  ${localTime(t.entryAt, tz).padStart(6)}–${localTime(t.exitAt, tz).padEnd(6)}${num(t.avgEntry).padStart(11)}${num(t.avgExit).padStart(11)}${num(t.points, 1).padStart(8)}${money(t.netPnl, 12)}  ${setupOf(t) === NO_SETUP ? pc.dim("—") : setupOf(t)}${noteMarker(t)}`,
     );
   }
   if (view.trips.length > trips.length) {

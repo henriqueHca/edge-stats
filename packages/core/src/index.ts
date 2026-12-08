@@ -14,7 +14,7 @@ export * from "./config";
 export * from "./calendar";
 
 // store
-export { Store } from "./store/store";
+export { Store, contractSeriesName } from "./store/store";
 export type { BarRow, IngestResult } from "./store/store";
 
 // registry
