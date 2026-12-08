@@ -631,3 +631,164 @@ describe("order lists exported twice", () => {
     });
   });
 });
+
+describe("two kinds of export, the cases a trader runs into", () => {
+  const dir = () => mkdtempSync(join(tmpdir(), "edge-stats-recon-"));
+  // 13:05 UTC is 10:05 in São Paulo: every trade here is one trading day.
+  const middayList = fills([f("buy", 1, 100, "2025-12-03T13:05:10.200Z")]); // exit still open
+  const eveningReport = fills([
+    f("buy", 1, 100, "2025-12-03T13:05:00Z"),
+    f("sell", 1, 110, "2025-12-03T14:30:00Z"),
+    f("sell", 1, 120, "2025-12-03T17:00:00Z"),
+    f("buy", 1, 118, "2025-12-03T17:10:00Z"),
+  ]);
+
+  it("completes a trade a midday order list caught open, in either order", () => {
+    const a = dir();
+    importJournalFills(a, middayList, { layout: "fills" });
+    saveTripNote(a, middayList[0]!.id, { setup: "Rompimento" });
+    const r = importJournalFills(a, eveningReport, { layout: "round-trips" });
+    expect(r).toMatchObject({ added: 4, total: 4, kept: [], conflicts: [] });
+    expect(r.replaced).toEqual([
+      { symbol: "WIN", date: "2025-12-03", removed: 1, added: 2, notesMoved: 1, notesLost: 0 },
+    ]);
+    const tripsA = buildRoundTrips(loadJournal(a).fills, settings);
+    expect(tripsA.map((t) => [t.status, t.netPnl])).toEqual([
+      ["closed", 2],
+      ["closed", 0.4],
+    ]);
+    expect(loadJournal(a).notes[eveningReport[0]!.id]?.setup).toBe("Rompimento");
+
+    const b = dir();
+    importJournalFills(b, eveningReport, { layout: "round-trips" });
+    const r2 = importJournalFills(b, middayList, { layout: "fills" });
+    expect(r2).toMatchObject({ added: 0, total: 4, replaced: [] });
+    expect(r2.kept).toEqual([{ symbol: "WIN", date: "2025-12-03", skipped: 1 }]);
+    expect(
+      buildRoundTrips(loadJournal(b).fills, settings).every((t) => t.status === "closed"),
+    ).toBe(true);
+  });
+
+  it("never lets a trade caught open reach into later days", () => {
+    const d = dir();
+    importJournalFills(d, middayList, { layout: "fills" });
+    // the next day only from a report, the day after from an order list
+    const nextDayReport = fills([
+      f("buy", 1, 100, "2025-12-04T13:00:00Z"),
+      f("sell", 1, 105, "2025-12-04T13:30:00Z"),
+      f("sell", 1, 106, "2025-12-04T18:00:00Z"),
+      f("buy", 1, 104, "2025-12-04T18:20:00Z"),
+    ]);
+    const thirdDayList = fills([
+      f("buy", 1, 100, "2025-12-05T12:30:05Z"),
+      f("sell", 1, 101, "2025-12-05T13:00:09Z"),
+    ]);
+    importJournalFills(d, nextDayReport, { layout: "round-trips" });
+    const r = importJournalFills(d, thirdDayList, { layout: "fills" });
+    expect(r).toMatchObject({ added: 2, replaced: [], kept: [] });
+    expect(loadJournal(d).fills).toHaveLength(7);
+  });
+
+  it("keeps a report trade that starts just after an order list trade ends", () => {
+    const d = dir();
+    const list = fills([
+      f("buy", 1, 100, "2025-12-03T14:58:10Z"),
+      f("sell", 1, 102, "2025-12-03T14:59:50Z"),
+    ]);
+    const report = fills([
+      f("buy", 1, 100, "2025-12-03T14:58:00Z"),
+      f("sell", 1, 102, "2025-12-03T14:59:00Z"),
+      f("buy", 1, 103, "2025-12-03T15:00:00Z"),
+      f("sell", 1, 104, "2025-12-03T15:04:00Z"),
+    ]);
+    importJournalFills(d, list, { layout: "fills" });
+    const r = importJournalFills(d, report, { layout: "round-trips" });
+    expect(r).toMatchObject({ added: 2, total: 4, replaced: [], conflicts: [] });
+    expect(r.kept).toEqual([{ symbol: "WIN", date: "2025-12-03", skipped: 2 }]);
+  });
+
+  it("keeps both and reports a conflict when overlapping trades do not match", () => {
+    const d = dir();
+    importJournalFills(
+      d,
+      fills([f("buy", 2, 100, "2025-12-03T13:00:10Z"), f("sell", 2, 110, "2025-12-03T13:30:20Z")]),
+      { layout: "fills" },
+    );
+    const r = importJournalFills(
+      d,
+      fills([f("buy", 1, 100, "2025-12-03T13:00:00Z"), f("sell", 1, 110, "2025-12-03T13:30:00Z")]),
+      { layout: "round-trips" },
+    );
+    expect(r).toMatchObject({ added: 2, total: 4, replaced: [], kept: [] });
+    expect(r.conflicts).toEqual([{ symbol: "WIN", date: "2025-12-03", trades: 1 }]);
+  });
+
+  it("moves the notes of every trade a replaced run held, reversals included", () => {
+    const d = dir();
+    // imported before the journal recorded the kind of export (no layout)
+    const legacy = fills([
+      f("buy", 1, 100, "2025-12-03T13:00:00Z"),
+      f("sell", 2, 110, "2025-12-03T13:10:00Z"),
+      f("buy", 1, 105, "2025-12-03T13:20:00Z"),
+    ]);
+    importJournalFills(d, legacy);
+    saveTripNote(d, legacy[0]!.id, { setup: "A" });
+    saveTripNote(d, `${legacy[1]!.id}-r`, { setup: "B" });
+    const list = fills([
+      f("buy", 1, 100, "2025-12-03T13:00:20Z"),
+      f("sell", 2, 110, "2025-12-03T13:10:15Z"),
+      f("buy", 1, 105, "2025-12-03T13:20:30Z"),
+    ]);
+    const r = importJournalFills(d, list, { layout: "fills" });
+    expect(r.replaced).toEqual([
+      { symbol: "WIN", date: "2025-12-03", removed: 3, added: 3, notesMoved: 2, notesLost: 0 },
+    ]);
+    const notes = loadJournal(d).notes;
+    expect(notes[list[0]!.id]?.setup).toBe("A");
+    expect(notes[`${list[1]!.id}-r`]?.setup).toBe("B");
+    expect(notes[legacy[0]!.id]).toBeUndefined();
+  });
+
+  it("records the kind of export on fills imported before it was recorded", () => {
+    const d = dir();
+    const list = fills([
+      f("buy", 1, 100, "2025-12-03T13:00:20Z"),
+      f("sell", 1, 110, "2025-12-03T13:10:15Z"),
+    ]);
+    importJournalFills(d, list);
+    const r = importJournalFills(d, list, { layout: "fills" });
+    expect(r).toMatchObject({ added: 0, duplicates: 2 });
+    expect(loadJournal(d).fills.map((x) => x.layout)).toEqual(["fills", "fills"]);
+  });
+});
+
+describe("order ids outside an order list", () => {
+  it("does not read an order column in a file of executions", () => {
+    const csv = [
+      "Ativo;C/V;Qtd;Preço;Data/Hora;Número Ordem",
+      "WINZ26;C;2;128000;01/12/2026 10:00:01;555",
+      "WINZ26;C;3;128005;01/12/2026 10:00:02;555",
+      "WINZ26;V;5;128100;01/12/2026 10:05:00;556",
+    ].join("\n");
+    const parsed = parseFillsCsv(csv, { timeZone: "America/Sao_Paulo" });
+    expect(parsed.fills.every((x) => x.orderId === undefined)).toBe(true);
+    const d = mkdtempSync(join(tmpdir(), "edge-stats-orderid-"));
+    const r = importJournalFills(d, fills(parsed.fills), { layout: parsed.layout });
+    expect(r).toMatchObject({ added: 3, duplicates: 0 });
+    const [trip] = buildRoundTrips(loadJournal(d).fills, settings);
+    expect(trip).toMatchObject({ status: "closed", quantity: 5 });
+  });
+
+  it("does not take one day's order for another day's with the same number", () => {
+    const d = mkdtempSync(join(tmpdir(), "edge-stats-orderid-"));
+    const day = (date: string, price: number) =>
+      fills([
+        { ...f("buy", 1, price, `${date}T13:00:00Z`), orderId: "15" },
+        { ...f("sell", 1, price + 10, `${date}T13:10:00Z`), orderId: "16" },
+      ]);
+    importJournalFills(d, day("2025-12-03", 100), { layout: "fills" });
+    const r = importJournalFills(d, day("2025-12-04", 200), { layout: "fills" });
+    expect(r).toMatchObject({ added: 2, updated: 0 });
+    expect(loadJournal(d).fills).toHaveLength(4);
+  });
+});

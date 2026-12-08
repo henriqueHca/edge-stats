@@ -12,9 +12,12 @@ uses [semantic versioning](https://semver.org/).
   name (stops DNS-rebinding pages from reading the journal; reads are open
   when `serve.host` is a wildcard address). CORS matches the exact host
   name (`localhost.example.com` is no longer localhost). Writes take only
-  JSON from a localhost page; request bodies are capped (1 MB; uploads
-  20 MB per statement, 20 bar files of 20 MB); unexpected errors no longer
-  echo paths to the client.
+  JSON from a page of the same origin (localhost name and port); request
+  bodies are capped (1 MB; uploads 20 MB per statement, up to 20 bar files
+  of 20 MB, about 85 MB per upload); unexpected and file-system errors no
+  longer echo paths to the client. On a wildcard bind (`--host 0.0.0.0`)
+  reads answer on IP addresses only, and `--host` counts like
+  `serve.host`.
 - Symbols name folders on disk, so config symbols are now 1-40 letters,
   digits, `.`, `_` or `-` (no path separators, nothing DuckDB would
   percent-encode); Profit exports must carry an asset code. A crafted
@@ -25,9 +28,26 @@ uses [semantic versioning](https://semver.org/).
 
 - Journal imports reconcile two kinds of export trade by trade instead of
   day by day: a midday order list and an evening operations report of the
-  same day now add up instead of one dropping the other's trades. Notes of
-  a replaced trade move to the trade replacing it. An order exported
-  partially filled and again complete (same `ClOrdID`) counts once.
+  same day now add up instead of one dropping the other's trades. A trade
+  is replaced only by the same trade (same direction and quantities, start
+  and end within 90 seconds) or, when an export caught it still open, by
+  its closed version; an overlap matching neither is kept and reported as
+  a conflict. Matching never crosses a trading day. Notes of a replaced
+  trade move to the trade replacing it, a reversal's second trade
+  included, and are written before the old fills go. An order exported
+  partially filled and again complete (same `ClOrdID`, same trading day)
+  counts once; order numbers of other exports are no longer used to merge
+  executions. Fills imported before layouts were recorded get theirs when
+  their file is imported again.
+- Profit bars: a sync whose source now returns no bars (a mistyped
+  folder) fails and keeps the stored bars; an export is pruned only when a
+  newer file holds every one of its bars (a shorter export arriving after
+  a fuller one no longer deletes the fuller one); a single-bar export is
+  refused, since its bar size cannot be read.
+- Journal page: `1.000` in the stop field is refused instead of read as
+  1; the trade chart shows a long trade's entry; the detail panel scrolls
+  into view only when it is off screen. CLI: an empty `--fee` value is
+  refused.
 - Profit bars: a sync that fails half way keeps the symbol's previous bars
   (staged rebuild); each contract is also stored as its own series, so a
   trade in the less traded contract of a roll week keeps its bars and
@@ -53,7 +73,10 @@ uses [semantic versioning](https://semver.org/).
   the journal files, settings, calendar and bars), Profit exports are
   parsed once per file version, and the page formats numbers and dates with
   shared formatters, shows the trade table 200 rows at a time and redraws
-  only the hover overlay when the pointer moves over the chart.
+  only the hover overlay when the pointer moves over the chart. Finished
+  trades are indexed by id (a chart switch no longer scans every trade),
+  a symbol's stored bar sizes are read once per bars version, and parsed
+  Profit exports are held up to a million bars.
 
 ### Added
 

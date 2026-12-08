@@ -90,8 +90,9 @@ async function syncOne(
   };
   if (rebuild) {
     // The source may hold several bar sizes; all of them are re-read into a
-    // staging folder and swapped in only once the read succeeded, so a bad
-    // file or option never leaves the symbol without its bars.
+    // staging folder and swapped in only once the read succeeded and found
+    // bars (a source that now returns none, like a mistyped folder, is an
+    // error), so a bad file or option never leaves the symbol without bars.
     await store.rebuildSymbolBars(symbol.symbol, async (staging) => {
       for await (const batch of adapter.fetchBars(ctx, { sinceMs: null, untilMs })) {
         // A rebuild's batches can step back in time (one series per bar size).

@@ -184,6 +184,8 @@ export interface JournalImportResult {
     notesLost: number;
   }[];
   kept: { symbol: string; date: string; skipped: number }[];
+  /** Overlapping trades from another kind of export that do not match: both kept. */
+  conflicts: { symbol: string; date: string; trades: number }[];
 }
 
 export interface BarsImportResult {

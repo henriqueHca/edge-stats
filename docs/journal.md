@@ -87,22 +87,35 @@ average price and to the millisecond.
 The operations report and the order list of the same day never share fill
 ids (one prints rounded averages to the minute, the other each fill to the
 millisecond), so importing both would count every trade twice. The two are
-reconciled trade by trade, not day by day:
+reconciled trade by trade, within each trading day, and only where one side
+is new in this import:
 
-- Each export's fills are cut into trades (flat to flat). Where a trade
-  from the less precise kind overlaps in time (within a minute, since the
-  report prints minutes) a trade from the more precise kind, and one of
-  the two is new in this import, the less precise one goes: replaced in
-  the journal, or left out of this import. An order list beats an
-  operations report, which beats fills imported before the journal
-  recorded the kind.
+- Each export's fills are cut into trades (flat to flat, never across a
+  trading day). The kinds rank: an order list (or another per-execution
+  export) over an operations report, over fills imported before the
+  journal recorded the kind.
+- The same trade in both: same direction, same quantities bought and sold,
+  and start and end within 90 seconds of each other (the report prints
+  minutes). The less detailed one goes: replaced in the journal, or left
+  out of this import.
+- A trade caught open: an export taken mid-trade holds a trade that has
+  not gone flat yet. When a later export has it closed (same direction,
+  same start, quantities no larger), the open part goes, whichever kind it
+  came from.
+- Trades that overlap in time but match neither way are both kept and
+  reported as a conflict, so you can check the day; nothing is removed on
+  a guess.
 - Trades only one file has are kept, so a midday order list and an
   evening report of the same day add up to the whole day.
 - Exports of the same kind always merge (two accounts, or a morning and an
-  afternoon file).
-- A replaced trade's note moves to the trade replacing it when both start
-  in the same direction; any other note is reported, and kept in
-  `notes.json`, so it can be redone.
+  afternoon file). In an order list, rows of one order (`ClOrdID`) seen
+  again the same trading day are the same order updated (partially filled,
+  then complete) and count once; other exports' order numbers are not
+  used, since one order can fill in several executions.
+- A replaced trade's notes move to the trade replacing it, trade by trade
+  (a reversal's second trade included) when both start in the same
+  direction; any other note is reported, and kept in `notes.json`, so it
+  can be redone.
 
 Re-importing the same file adds nothing: a fill's id hashes its content and
 its position among identical fills. Import overlapping statements freely.
@@ -181,12 +194,18 @@ The API holds your trades, and any website open in your browser can send
 requests to `127.0.0.1`, so:
 
 - every request must be addressed to a local host name (`localhost`,
-  `127.0.0.1`, `::1` or `serve.host`), which stops a DNS-rebinding page
-  from reading your journal; reads skip this only when `serve.host` is a
-  wildcard address (`0.0.0.0`), i.e. you chose to serve your network;
-- only a localhost page may read responses (CORS, exact host name);
-- writes take only `application/json`, from a localhost page;
+  `127.0.0.1`, `::1`) or the address `serve` listens on (`--host` or
+  `serve.host`), which stops a DNS-rebinding page from reading your
+  journal; when that address is a wildcard (`0.0.0.0`), i.e. you chose to
+  serve your network, reads also answer on any IP address, never on a
+  name;
+- only a page of the same origin may read responses or write: a localhost
+  name and the same port as the request (the dashboard, or the Vite dev
+  server proxying to it), not another program on another localhost port;
+- writes take only `application/json`;
 - bodies are capped before they are read: 1 MB, except a statement upload
-  (20 MB of text) and a bars upload (20 files, 20 MB each);
-- unexpected errors answer with a generic message; the details stay in the
-  terminal running `edgestats serve`.
+  (20 MB of text) and a bars upload (up to 20 files of 20 MB, about 85 MB
+  per upload);
+- unexpected errors, and file-system errors (which carry paths), answer
+  with a generic message; the details stay in the terminal running
+  `edgestats serve`.

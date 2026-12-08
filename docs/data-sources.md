@@ -272,7 +272,7 @@ edgestats bars import WINZ26_F_0_1min_….csv WDOF27_F_0_1min_….csv BITZ26_F_0
 ```
 
 (or **Importar barras (Profit)** on the Journal page, up to 20 files of
-20 MB at a time). Each export is checked (one asset per file, an asset code
+20 MB, about 85 MB per upload). Each export is checked (one asset per file, an asset code
 of letters and digits like `WINZ26`, `WIN$N` or `PETR4`) and kept in
 `<dataDir>/imports/profit/`, or in the symbol's `adapterOptions.path` when
 it has one; its root (`WIN` for `WINZ26`) becomes a symbol like
@@ -284,8 +284,9 @@ it has one; its root (`WIN` for `WINZ26`) becomes a symbol like
 and syncs. The symbol's `tf` is the finest size imported for it, and moves
 to a finer one when one arrives. The bar size of a file is read from its
 bars: the smallest gap between bars that recurs (at least twice, in at
-least 2% of the gaps), so a thin market with missing minutes still reads as
-1 minute.
+least 2% of the gaps; in a file with fewer than 20 gaps, the smallest gap),
+so a thin market with missing minutes still reads as 1 minute. A file with
+a single bar is refused: its size cannot be read.
 
 Every sync rebuilds the symbol from the whole folder, so overlapping or
 repeated exports are fine: where two files hold the same
@@ -296,7 +297,11 @@ traded the most that day, and every bar keeps its contract, so the journal
 measures each trade only against bars of the contract it was executed in.
 Each contract is also stored as its own series, `WIN~WINZ26` (the `~` is
 why a configured symbol cannot contain one), so in a roll week a trade in
-the contract that traded less still has its bars.
+the contract that traded less still has its bars. These series are part
+of the store: a whole-table bars export (`edgestats export --table bars`
+without `--symbol`) includes their rows next to the root's, and the store
+fingerprint counts them. Queries, presets and session features read only
+the root.
 
 The rebuild is staged: the new bars are written aside and swapped in at the
 end, so a sync that fails half way leaves the symbol's previous bars in

@@ -41,7 +41,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DateTime } from "luxon";
 import { z } from "zod";
 import { SYMBOL_NAME } from "../config";
@@ -225,6 +225,12 @@ export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfi
     );
   }
   const bars = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+  const tfMinutes = barMinutes(bars);
+  if (tfMinutes === null) {
+    throw new Error(
+      `this export has ${bars.length} bar(s) and no two within 4 hours, so its bar size cannot be read: export a longer stretch of the intraday chart`,
+    );
+  }
   const warnings: string[] = [];
   if (noVolume > 0) {
     warnings.push(
@@ -235,7 +241,7 @@ export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfi
     contract,
     root: profitRoot(contract),
     bars,
-    tfMinutes: barMinutes(bars),
+    tfMinutes,
     skipped,
     warnings,
   };
@@ -247,10 +253,13 @@ export function parseProfitBars(text: string, timeZone = PROFIT_TZ): ParsedProfi
  * contract (a second-month future, BIT) most 1-minute bars are missing,
  * and 2-minute gaps can outnumber 1-minute ones; but a 5-minute export
  * never has a 1-minute gap. Gaps over 4 hours (overnight, weekends) are
- * ignored. "Recurs" means at least 2% of the gaps (and twice), so a
- * stray bar off the grid does not shrink the size of a coarse export.
+ * ignored. "Recurs" means at least 2% of the gaps and at least twice, so
+ * a stray bar off the grid does not shrink the size of a coarse export;
+ * an export with fewer than 20 gaps is too short to tell a stray, and its
+ * smallest gap counts. Null when there is no gap at all (a single bar, or
+ * one bar per session): the size cannot be read.
  */
-function barMinutes(bars: ProfitBar[]): number {
+function barMinutes(bars: ProfitBar[]): number | null {
   const counts = new Map<number, number>();
   let total = 0;
   for (let i = 1; i < bars.length; i += 1) {
@@ -262,7 +271,7 @@ function barMinutes(bars: ProfitBar[]): number {
     counts.set(gap, (counts.get(gap) ?? 0) + 1);
     total += 1;
   }
-  if (total === 0) return 1;
+  if (total === 0) return null;
   const floor = total < 20 ? 1 : Math.max(2, Math.ceil(total * 0.02));
   const recurring = [...counts].filter(([, n]) => n >= floor).map(([gap]) => gap);
   return recurring.length > 0 ? Math.min(...recurring) : Math.min(...counts.keys());
@@ -275,15 +284,44 @@ export function readProfitFile(file: string): ParsedProfitBars {
 /*
   Parsed exports, kept while their file is unchanged: `edgestats serve`
   re-syncs on every upload, and re-reading a folder of untouched exports
-  was most of the cost. Keyed by path, checked by size and mtime.
+  was most of the cost. Keyed by path, checked by size and mtime. A parsed
+  bar costs about 200 bytes, so the cache holds at most PARSED_MAX_BARS
+  bars (about 200 MB), dropping the least recently read file first, and
+  forgets a file once it leaves its folder.
 */
+const PARSED_MAX_BARS = 1_000_000;
 const parsedFiles = new Map<string, { size: number; mtimeMs: number; parsed: ParsedProfitBars }>();
+let parsedBars = 0;
+
+function rememberParsed(file: string, size: number, mtimeMs: number, parsed: ParsedProfitBars) {
+  forgetParsed(file);
+  parsedFiles.set(file, { size, mtimeMs, parsed });
+  parsedBars += parsed.bars.length;
+  for (const [key, entry] of parsedFiles) {
+    if (parsedBars <= PARSED_MAX_BARS || key === file) break;
+    parsedFiles.delete(key);
+    parsedBars -= entry.parsed.bars.length;
+  }
+}
+
+function forgetParsed(file: string): void {
+  const entry = parsedFiles.get(file);
+  if (entry === undefined) return;
+  parsedFiles.delete(file);
+  parsedBars -= entry.parsed.bars.length;
+}
+
 function readProfitFileCached(file: string): ParsedProfitBars {
   const st = statSync(file);
   const hit = parsedFiles.get(file);
-  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.parsed;
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
+    // Most recently used goes last (the Map keeps insertion order).
+    parsedFiles.delete(file);
+    parsedFiles.set(file, hit);
+    return hit.parsed;
+  }
   const parsed = readProfitFile(file);
-  parsedFiles.set(file, { size: st.size, mtimeMs: st.mtimeMs, parsed });
+  rememberParsed(file, st.size, st.mtimeMs, parsed);
   return parsed;
 }
 
@@ -410,10 +448,14 @@ export const profitAdapter: Adapter = {
     const root = (opts.root ?? ctx.symbol.symbol).toUpperCase();
     const dir = profitImportDir(ctx.dataDir, opts.path);
     const parsed: ParsedProfitBars[] = [];
+    const listed = new Set<string>();
     for (const file of exportFiles(dir)) {
+      listed.add(file);
       // A file this import saved names its contract: other roots are not read.
-      const named = savedNameParts(file.slice(dir.length + 1));
+      const named = savedNameParts(basename(file));
       if (named && profitRoot(named.contract) !== root) continue;
+      // Parsing a large export takes a moment: let the server answer between files.
+      await new Promise((r) => setImmediate(r));
       let p: ParsedProfitBars;
       try {
         p = readProfitFileCached(file);
@@ -423,6 +465,10 @@ export const profitAdapter: Adapter = {
       }
       if (p.root !== root) continue;
       parsed.push(p);
+    }
+    // Files gone from this folder (pruned, moved) leave the cache.
+    for (const key of parsedFiles.keys()) {
+      if (dirname(key) === dir && !listed.has(key)) forgetParsed(key);
     }
     // Each bar size is its own series (tf=1m, tf=5m, …): a 5-minute export
     // reaches further back, a 1-minute export is finer. MAE/MFE are measured
@@ -484,7 +530,7 @@ export interface SavedProfitExport {
   added: boolean;
   /** Where the export now lives, inside the data dir. */
   savedAs: string;
-  /** Earlier exports of the same contract and bar size whose dates this one covers, now removed. */
+  /** Exports of the same contract and bar size this one contains bar for bar and extends, now removed. */
   superseded: number;
   /** Things read but not as expected, for the import report. */
   warnings: string[];
@@ -493,9 +539,12 @@ export interface SavedProfitExport {
 /**
  * Validate a Profit export and keep a copy in the import folder, named by
  * contract, timeframe, range and content hash (so importing the same file
- * twice keeps one copy). Earlier exports of the same contract and bar size
- * whose dates fall inside this one's are removed: this one repeats their
- * bars, with final values. Throws, saving nothing, when it is not an export.
+ * twice keeps one copy). A saved export of the same contract and bar size
+ * is removed only when this one holds every one of its bars and more (the
+ * same history, exported later): order of import does not matter, and an
+ * older or shorter export never removes a fuller one. Overlapping exports
+ * that neither contains are both kept; the sync takes each bar from the
+ * file that reaches further. Throws, saving nothing, when it is not an export.
  * `dirFor` picks the folder per root (a symbol configured with its own
  * adapterOptions.path); default <dataDir>/imports/profit.
  */
@@ -522,8 +571,12 @@ export function saveProfitExport(
     writeFileSync(tmp, bytes);
     renameSync(tmp, target);
   }
+  // The sync that follows reads this file: hand it the parse already done.
+  const st = statSync(target);
+  rememberParsed(target, st.size, st.mtimeMs, parsed);
   let superseded = 0;
   if (from !== null && to !== null) {
+    const mine = new Set(parsed.bars.map((b) => b.ts));
     for (const other of readdirSync(dir)) {
       const o = savedNameParts(other);
       if (
@@ -532,12 +585,24 @@ export function saveProfitExport(
         o.contract !== parsed.contract ||
         o.tfMinutes !== parsed.tfMinutes ||
         o.from === "x" ||
-        o.to === "x"
+        o.to === "x" ||
+        o.from < from ||
+        o.to > to
       ) {
         continue;
       }
-      if (o.from >= from && o.to <= to) {
-        rmSync(join(dir, other), { force: true });
+      const path = join(dir, other);
+      let theirs: ParsedProfitBars;
+      try {
+        theirs = readProfitFileCached(path);
+      } catch {
+        continue; // unreadable: not ours to judge, leave it
+      }
+      const contained =
+        theirs.bars.length < parsed.bars.length && theirs.bars.every((b) => mine.has(b.ts));
+      if (contained) {
+        rmSync(path, { force: true });
+        forgetParsed(path);
         superseded += 1;
       }
     }

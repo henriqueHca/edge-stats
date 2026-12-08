@@ -182,22 +182,31 @@ export interface ImportFillsResult {
   total: number;
   symbols: string[];
   /**
-   * Trades the journal had from a less precise export, replaced by this
-   * file's fills covering the same time: an order list beats an operations
-   * report. Per symbol and day.
+   * Trades the journal had that this file's trades replace, per symbol and
+   * day: the same trade from a less precise export (an order list beats an
+   * operations report), or a trade an earlier order list caught still open
+   * that this file has complete.
    */
   replaced: {
     symbol: string;
     date: string;
+    /** Fills removed from the journal. */
     removed: number;
+    /** This file's fills that took their place. */
     added: number;
-    /** Notes moved to the replacing trade (same time and direction). */
+    /** Notes moved to the replacing trade (same order of trades, same direction). */
     notesMoved: number;
-    /** Notes left on a trade that no longer exists (kept in notes.json). */
+    /** Notes that found no replacing trade (they stay in notes.json, on the old id). */
     notesLost: number;
   }[];
-  /** This file's trades left out: the journal has the same time from a more precise export. */
+  /** This file's trades left out: the journal already has them from a more precise or more complete export. */
   kept: { symbol: string; date: string; skipped: number }[];
+  /**
+   * This file's trades that overlap in time a trade from another kind of
+   * export without being the same trade (side, quantity or times differ).
+   * Both are kept, so the day may count a trade twice: check it.
+   */
+  conflicts: { symbol: string; date: string; trades: number }[];
 }
 
 const LAYOUT_RANK = { fills: 2, "round-trips": 1 } as const;
@@ -206,67 +215,155 @@ function layoutRank(layout: JournalFill["layout"]): number {
   return layout === undefined ? 0 : LAYOUT_RANK[layout];
 }
 
-/** Report times are whole minutes; two trades this close still overlap. */
-const OVERLAP_SLACK_MS = 60_000;
+/**
+ * Two exports of one trade agree to within this: a report prints entry and
+ * exit to the minute (an order list to the millisecond), so the same fill
+ * can read up to 59 s apart; the margin covers clock rounding on top.
+ */
+const MATCH_TOLERANCE_MS = 90_000;
 
 interface Segment {
   fills: JournalFill[];
   start: number;
   end: number;
+  /** Trading day (journal zone) the segment lies in. */
+  day: string;
+  /** Holds a fill this import brings. */
   fresh: boolean;
+  /** Ended flat. An open segment is a trade the export caught in progress (or a position held overnight). */
+  closed: boolean;
+  first: "buy" | "sell";
+  bought: number;
+  sold: number;
+  dropped: boolean;
 }
 
 /**
- * Split one symbol's fills (time order) into flat-to-flat segments: a
- * segment opens when the position leaves zero and closes when it returns.
- * A segment is a trade, or a run of trades that never went flat.
+ * Split one symbol's fills of one export kind (time order) into segments:
+ * a segment opens when the position leaves zero and closes when it returns,
+ * and never crosses a trading day (the position carries over, the segment
+ * does not). A segment is a trade, or a run of trades that never went flat.
  */
-function segments(fills: JournalFill[], fresh: Set<JournalFill>): Segment[] {
+function segments(
+  fills: JournalFill[],
+  fresh: Set<JournalFill>,
+  tsOf: (f: JournalFill) => number,
+  dayOf: (ms: number) => string,
+): Segment[] {
   const out: Segment[] = [];
   let cur: Segment | null = null;
   let pos = 0;
   for (const f of fills) {
-    const t = Date.parse(f.executedAt);
+    const t = tsOf(f);
+    const d = dayOf(t);
+    if (cur !== null && cur.day !== d) cur = null;
     if (cur === null) {
-      cur = { fills: [], start: t, end: t, fresh: false };
+      cur = {
+        fills: [],
+        start: t,
+        end: t,
+        day: d,
+        fresh: false,
+        closed: false,
+        first: f.side,
+        bought: 0,
+        sold: 0,
+        dropped: false,
+      };
       out.push(cur);
     }
     cur.fills.push(f);
     cur.end = t;
     if (fresh.has(f)) cur.fresh = true;
+    if (f.side === "buy") cur.bought += f.quantity;
+    else cur.sold += f.quantity;
     pos += f.side === "buy" ? f.quantity : -f.quantity;
     if (Math.abs(pos) < 1e-9) {
       pos = 0;
+      cur.closed = true;
       cur = null;
     }
   }
   return out;
 }
 
-function overlaps(a: Segment, b: Segment): boolean {
-  return a.start <= b.end + OVERLAP_SLACK_MS && b.start <= a.end + OVERLAP_SLACK_MS;
+const near = (a: number, b: number): boolean => Math.abs(a - b) <= MATCH_TOLERANCE_MS;
+const sameQty = (a: number, b: number): boolean => Math.abs(a - b) < 1e-9;
+
+/** The same trade in two exports: same side first, same quantities, same times (within the tolerance). */
+function sameTrade(a: Segment, b: Segment): boolean {
+  return (
+    a.closed === b.closed &&
+    a.first === b.first &&
+    sameQty(a.bought, b.bought) &&
+    sameQty(a.sold, b.sold) &&
+    near(a.start, b.start) &&
+    near(a.end, b.end)
+  );
+}
+
+/** `part` is `whole` caught in progress: an open trade that started with it and holds no more than it. */
+function inProgressOf(part: Segment, whole: Segment): boolean {
+  return (
+    !part.closed &&
+    whole.closed &&
+    part.first === whole.first &&
+    near(part.start, whole.start) &&
+    part.bought <= whole.bought + 1e-9 &&
+    part.sold <= whole.sold + 1e-9 &&
+    part.end <= whole.end + MATCH_TOLERANCE_MS
+  );
+}
+
+const timeOverlap = (a: Segment, b: Segment): boolean => a.start <= b.end && b.start <= a.end;
+
+/**
+ * Trade ids a run of fills produces, in order, with their direction: the
+ * same rule as buildRoundTrips (a trade is named after its first fill, and
+ * the trade a reversing fill opens after that fill plus "-r").
+ */
+function tripIdsOf(fills: JournalFill[]): { id: string; side: "buy" | "sell" }[] {
+  const out: { id: string; side: "buy" | "sell" }[] = [];
+  let pos = 0;
+  for (const f of fills) {
+    const signed = f.side === "buy" ? f.quantity : -f.quantity;
+    if (pos === 0) {
+      out.push({ id: f.id, side: f.side });
+    } else if (Math.sign(pos) !== Math.sign(signed) && Math.abs(signed) > Math.abs(pos) + 1e-9) {
+      out.push({ id: `${f.id}-r`, side: f.side });
+    }
+    pos += signed;
+    if (Math.abs(pos) < 1e-9) pos = 0;
+  }
+  return out;
 }
 
 /**
  * Merge fills into the journal.
  *
  * - A fill already present (same id) is a duplicate.
- * - A fill naming an order already in the journal (order lists carry the
- *   order id) updates it when this export shows it further along: an order
- *   exported while partially executed, then again once complete, counts
- *   once, with its final quantity and price. The fill keeps its id, so the
- *   trade's note stays.
+ * - In an order list (one row per order, with its status and executed
+ *   quantity) a row naming an order already in the journal updates it when
+ *   this export shows it further along: an order exported while partially
+ *   executed, then again once complete, counts once, with its final
+ *   quantity and price, and keeps its id (so the trade's note stays).
  * - The same trades can arrive in two kinds of export: an operations
  *   report (one row per operation, minute times, rounded averages) and an
- *   order list (one row per order, to the second). Their fills never share
- *   ids. Where a trade from the less precise kind overlaps in time a trade
- *   from the more precise kind, and one of them is new, the less precise
- *   one goes: replaced in the journal, or left out of this import. Trades
- *   only one file has are kept, so a midday order list and an evening
- *   report add up to the whole day. Exports of the same kind always merge
- *   (two accounts, or a morning and an afternoon file). A replaced trade's
- *   note moves to the trade replacing it when both start in the same
- *   direction.
+ *   order list (one row per order, to the millisecond). Their fills never
+ *   share ids, so each kind's fills are cut into trades (flat to flat,
+ *   within a trading day) and compared, wherever one side is new:
+ *   - the same trade (side, quantities, entry and exit within 90 s) in
+ *     both: the less precise one goes, replaced in the journal or left out
+ *     of this import;
+ *   - a trade an order list caught still open, which the other export has
+ *     complete: the open one goes;
+ *   - trades that overlap in time without being the same: both stay and
+ *     the import reports a conflict to check;
+ *   - trades only one export has stay, so a midday order list and an
+ *     evening report add up to the whole day.
+ *   Exports of the same kind always merge (two accounts, or a morning and
+ *   an afternoon file). Notes on a replaced trade move to the trade
+ *   replacing it, trade by trade in order, when the direction matches.
  */
 export function importJournalFills(
   dataDir: string,
@@ -278,6 +375,27 @@ export function importJournalFills(
   const { fills: existing, notes, settings } = loadJournal(dataDir);
   const zone = opts.timeZone ?? settings.timeZone;
   const tagged = incoming.map((f) => (opts.layout ? { ...f, layout: opts.layout } : f));
+  const tsCache = new Map<JournalFill, number>();
+  const tsOf = (f: JournalFill): number => {
+    let t = tsCache.get(f);
+    if (t === undefined) {
+      t = Date.parse(f.executedAt);
+      tsCache.set(f, t);
+    }
+    return t;
+  };
+
+  const dayCache = new Map<number, string>();
+  const dayFmt = new Intl.DateTimeFormat("sv-SE", { timeZone: zone });
+  const dayOf = (ms: number): string => {
+    const hour = Math.floor(ms / 3_600_000);
+    let d = dayCache.get(hour);
+    if (d === undefined) {
+      d = dayFmt.format(ms);
+      dayCache.set(hour, d);
+    }
+    return d;
+  };
 
   // 1. Duplicates and order updates.
   const working = existing.slice();
@@ -296,12 +414,15 @@ export function importJournalFills(
   let updated = 0;
   const later = (a: JournalFill, b: JournalFill): boolean =>
     a.executedAt > b.executedAt || (a.executedAt === b.executedAt && a.quantity > b.quantity);
+  // An order id names one order within a trading day: some brokers reuse
+  // numbers from one day to the next, and an order lives one day.
+  const sameOrder = (a: JournalFill, b: JournalFill): boolean => dayOf(tsOf(a)) === dayOf(tsOf(b));
   for (const f of tagged) {
     const k = orderKey(f);
     if (k !== null) {
       const i = indexByOrder.get(k);
       const cur = i === undefined ? undefined : working[i];
-      if (i !== undefined && cur !== undefined) {
+      if (i !== undefined && cur !== undefined && sameOrder(f, cur)) {
         if (later(f, cur)) {
           working[i] = { ...f, id: cur.id };
           updated += 1;
@@ -312,7 +433,7 @@ export function importJournalFills(
       }
       const j = freshByOrder.get(k);
       const mine = j === undefined ? undefined : fresh[j];
-      if (j !== undefined && mine !== undefined) {
+      if (j !== undefined && mine !== undefined && sameOrder(f, mine)) {
         if (later(f, mine)) fresh[j] = { ...f, id: mine.id };
         duplicates += 1;
         continue;
@@ -320,11 +441,17 @@ export function importJournalFills(
     }
     const known = indexById.get(f.id);
     if (known !== undefined || freshIds.has(f.id)) {
-      // Same content imported before the order id was recorded: record it now.
+      // Same content imported before the journal recorded its order id or
+      // its kind of export: record them now.
       const cur = known === undefined ? undefined : working[known];
-      if (k !== null && known !== undefined && cur !== undefined && cur.orderId === undefined) {
-        working[known] = { ...cur, orderId: f.orderId };
-        indexByOrder.set(k, known);
+      if (known !== undefined && cur !== undefined) {
+        const patch: Partial<JournalFill> = {};
+        if (k !== null && cur.orderId === undefined) {
+          patch.orderId = f.orderId;
+          indexByOrder.set(k, known);
+        }
+        if (cur.layout === undefined && f.layout !== undefined) patch.layout = f.layout;
+        if (Object.keys(patch).length > 0) working[known] = { ...cur, ...patch };
       }
       duplicates += 1;
       continue;
@@ -334,20 +461,57 @@ export function importJournalFills(
     fresh.push(f);
   }
 
-  // 2. The same trades from two kinds of export: the more precise kind wins.
+  // 2. The same trades from two kinds of export.
   const freshSet = new Set(fresh);
   const drop = new Set<JournalFill>();
-  // old trade id → the segment replacing it and its replaced-row key
-  const replacedBy = new Map<string, { seg: Segment; key: string }>();
-  const winnersCounted = new Set<Segment>();
-  const day = (ms: number): string => DateTime.fromMillis(ms, { zone }).toISODate() ?? "";
   const replaced = new Map<string, ImportFillsResult["replaced"][number]>();
   const kept = new Map<string, ImportFillsResult["kept"][number]>();
+  const conflicts = new Map<string, ImportFillsResult["conflicts"][number]>();
+  // replaced segment → the segment that took its place (for the notes)
+  const replacements: { old: Segment; by: Segment; key: string }[] = [];
+  const counted = new Set<Segment>();
   const all = [...working, ...fresh];
-  for (const symbol of new Set(fresh.map((f) => f.symbol))) {
-    const mine = all
-      .filter((f) => f.symbol === symbol)
-      .sort((a, b) => a.executedAt.localeCompare(b.executedAt));
+
+  const resolve = (loser: Segment, winner: Segment, symbol: string): void => {
+    loser.dropped = true;
+    for (const f of loser.fills) drop.add(f);
+    const key = `${symbol}|${loser.day}`;
+    const oldFills = loser.fills.filter((f) => !freshSet.has(f));
+    const newFills = loser.fills.filter((f) => freshSet.has(f));
+    if (oldFills.length > 0) {
+      const r = replaced.get(key) ?? {
+        symbol,
+        date: loser.day,
+        removed: 0,
+        added: 0,
+        notesMoved: 0,
+        notesLost: 0,
+      };
+      r.removed += oldFills.length;
+      if (!counted.has(winner)) {
+        counted.add(winner);
+        r.added += winner.fills.filter((f) => freshSet.has(f)).length;
+      }
+      replaced.set(key, r);
+      replacements.push({ old: loser, by: winner, key });
+    }
+    if (newFills.length > 0) {
+      const k = kept.get(key) ?? { symbol, date: loser.day, skipped: 0 };
+      k.skipped += newFills.length;
+      kept.set(key, k);
+    }
+  };
+
+  const bySymbol = new Map<string, JournalFill[]>();
+  const freshSymbols = new Set(fresh.map((f) => f.symbol));
+  for (const f of all) {
+    if (!freshSymbols.has(f.symbol)) continue;
+    const list = bySymbol.get(f.symbol) ?? [];
+    list.push(f);
+    bySymbol.set(f.symbol, list);
+  }
+  for (const [symbol, mine] of bySymbol) {
+    mine.sort((a, b) => tsOf(a) - tsOf(b));
     const byRank = new Map<number, Segment[]>();
     for (const rank of new Set(mine.map((f) => layoutRank(f.layout)))) {
       byRank.set(
@@ -355,81 +519,83 @@ export function importJournalFills(
         segments(
           mine.filter((f) => layoutRank(f.layout) === rank),
           freshSet,
+          tsOf,
+          dayOf,
         ),
       );
     }
     const ranks = [...byRank.keys()].sort((a, b) => a - b);
     for (const low of ranks) {
-      for (const seg of byRank.get(low) ?? []) {
-        let winner: Segment | undefined;
-        for (const high of ranks) {
-          if (high <= low) continue;
-          winner = (byRank.get(high) ?? []).find((h) => (seg.fresh || h.fresh) && overlaps(seg, h));
-          if (winner) break;
-        }
-        if (!winner) continue;
-        for (const f of seg.fills) drop.add(f);
-        const key = `${symbol}|${day(seg.start)}`;
-        const [, date = ""] = key.split("|");
-        const oldFills = seg.fills.filter((f) => !freshSet.has(f));
-        const newFills = seg.fills.filter((f) => freshSet.has(f));
-        if (oldFills.length > 0) {
-          const r = replaced.get(key) ?? {
-            symbol,
-            date,
-            removed: 0,
-            added: 0,
-            notesMoved: 0,
-            notesLost: 0,
-          };
-          r.removed += oldFills.length;
-          if (!winnersCounted.has(winner)) {
-            winnersCounted.add(winner);
-            r.added += winner.fills.filter((f) => freshSet.has(f)).length;
+      for (const high of ranks) {
+        if (high <= low) continue;
+        const lows = byRank.get(low) ?? [];
+        const highs = byRank.get(high) ?? [];
+        // Both lists run in time order: walk them together.
+        let h0 = 0;
+        for (const l of lows) {
+          if (l.dropped) continue;
+          while (h0 < highs.length && (highs[h0]?.end ?? 0) + MATCH_TOLERANCE_MS < l.start) h0 += 1;
+          let overlapping = false;
+          for (let i = h0; i < highs.length; i += 1) {
+            const h = highs[i];
+            if (h === undefined || h.start > l.end + MATCH_TOLERANCE_MS) break;
+            if (h.dropped || h.day !== l.day || !(l.fresh || h.fresh)) continue;
+            if (sameTrade(l, h)) {
+              resolve(l, h, symbol);
+              break;
+            }
+            if (inProgressOf(h, l)) {
+              resolve(h, l, symbol);
+              continue;
+            }
+            if (inProgressOf(l, h)) {
+              resolve(l, h, symbol);
+              break;
+            }
+            if (timeOverlap(l, h)) overlapping = true;
           }
-          replaced.set(key, r);
-          const first = seg.fills[0];
-          if (first) replacedBy.set(first.id, { seg: winner, key });
-        }
-        if (newFills.length > 0) {
-          const k = kept.get(key) ?? { symbol, date, skipped: 0 };
-          k.skipped += newFills.length;
-          kept.set(key, k);
+          if (overlapping && !l.dropped) {
+            const key = `${symbol}|${l.day}`;
+            const c = conflicts.get(key) ?? { symbol, date: l.day, trades: 0 };
+            c.trades += 1;
+            conflicts.set(key, c);
+          }
         }
       }
     }
   }
 
-  // 3. Notes of replaced trades follow them when the replacement starts the same way.
-  let notesChanged = false;
-  for (const [oldId, { seg, key }] of replacedBy) {
+  // 3. Notes of replaced trades follow them, trade by trade in order, when
+  //    the direction matches. Written before the fills and removed from the
+  //    old ids only after, so a failure in between never loses a note.
+  const moves: { from: string; to: string }[] = [];
+  for (const { old, by, key } of replacements) {
     const r = replaced.get(key);
-    for (const suffix of ["", "-r"]) {
-      const note = notes[`${oldId}${suffix}`];
-      if (note === undefined) continue;
-      const oldFirst = all.find((f) => f.id === oldId);
-      const target = seg.fills[0];
-      if (
-        target &&
-        oldFirst &&
-        target.side === oldFirst.side &&
-        notes[`${target.id}${suffix}`] === undefined
-      ) {
-        notes[`${target.id}${suffix}`] = note;
-        delete notes[`${oldId}${suffix}`];
-        notesChanged = true;
+    const olds = tripIdsOf(old.fills);
+    const news = tripIdsOf(by.fills);
+    olds.forEach((o, i) => {
+      const note = notes[o.id];
+      if (note === undefined) return;
+      const target = news[i];
+      if (target && target.side === o.side && notes[target.id] === undefined) {
+        notes[target.id] = note;
+        moves.push({ from: o.id, to: target.id });
         if (r) r.notesMoved += 1;
       } else if (r) {
         r.notesLost += 1;
       }
-    }
+    });
   }
+  if (moves.length > 0) writeJson(join(dir, "notes.json"), { version: 1, notes });
 
   const fills = [...working.filter((f) => !drop.has(f)), ...fresh.filter((f) => !drop.has(f))];
   const added = fresh.filter((f) => !drop.has(f)).length;
-  fills.sort((a, b) => a.executedAt.localeCompare(b.executedAt));
+  fills.sort((a, b) => tsOf(a) - tsOf(b));
   writeFills(join(dir, "fills.json"), fills);
-  if (notesChanged) writeJson(join(dir, "notes.json"), { version: 1, notes });
+  if (moves.length > 0) {
+    for (const m of moves) delete notes[m.from];
+    writeJson(join(dir, "notes.json"), { version: 1, notes });
+  }
   const byDate = <T extends { date: string; symbol: string }>(a: T, b: T): number =>
     a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol);
   return {
@@ -440,6 +606,7 @@ export function importJournalFills(
     symbols: [...new Set(incoming.map((f) => f.symbol))].sort(),
     replaced: [...replaced.values()].sort(byDate),
     kept: [...kept.values()].sort(byDate),
+    conflicts: [...conflicts.values()].sort(byDate),
   };
 }
 
@@ -519,18 +686,39 @@ function windowsFor(
  * when the store keeps one for every contract the trade was executed in,
  * else the symbol's rolled series (bars there are filtered by contract).
  */
+/*
+  A series' stored bar sizes, remembered until the bars change: measuring
+  thousands of trades asks for the same few series over and over, and each
+  answer reads the folder.
+*/
+const storedTfs = new Map<string, string[]>();
+let storedTfsVersion = "";
+function barTimeframesOf(store: Store, series: string): string[] {
+  const version = `${resolve(store.dataDir)}|${store.barsVersion}`;
+  if (version !== storedTfsVersion) {
+    storedTfs.clear();
+    storedTfsVersion = version;
+  }
+  let tfs = storedTfs.get(series);
+  if (tfs === undefined) {
+    tfs = store.barTimeframes(series);
+    storedTfs.set(series, tfs);
+  }
+  return tfs;
+}
+
 function tradeSeries(store: Store, trip: JournalTrip): string[] {
   const contracts = tradedContracts(trip);
   if (contracts.length > 0) {
     const names = [...new Set(contracts)].map((c) => contractSeriesName(trip.symbol, c));
-    if (names.every((n) => store.barTimeframes(n).length > 0)) return names;
+    if (names.every((n) => barTimeframesOf(store, n).length > 0)) return names;
   }
   return [trip.symbol];
 }
 
 /** Bar sizes stored for every one of the series, finest first. */
 function seriesTimeframes(store: Store, series: string[]): string[] {
-  const lists = series.map((n) => store.barTimeframes(n));
+  const lists = series.map((n) => barTimeframesOf(store, n));
   const first = lists[0] ?? [];
   return first.filter((tf) => lists.every((l) => l.includes(tf)));
 }
@@ -659,8 +847,12 @@ export interface JournalViewOptions extends JournalFilter {
   resolves the session calendar over the whole history and measures every
   trade's excursions, about a second for two years of scalping, which the
   dashboard paid on every chart switch. The cache holds while the journal
-  files, the configured symbols, the calendars and the stored bars are
-  unchanged; any change rebuilds the affected layer.
+  files, the configured symbols, the calendar folder and the stored bars are
+  unchanged; any change rebuilds the affected layer. Notes are attached
+  last, keyed on notes.json, so saving a note does not re-measure trades.
+  The calendar is checked by its folder's mtime, which changes when a file
+  is added or removed there but not when one is edited in place: after
+  editing a calendar file, restart `edgestats serve`.
 */
 interface TripsCache {
   key: string;
@@ -674,6 +866,9 @@ interface ExcursionCache {
 }
 let tripsCache: TripsCache | null = null;
 let excursionCache: ExcursionCache | null = null;
+/** The finished trades (notes and excursions attached) and an index by id. */
+let viewTripsCache: { key: string; trips: JournalTrip[]; byId: Map<string, JournalTrip> } | null =
+  null;
 
 function tripsKey(dataDir: string, config: EdgeStatsConfig): string {
   const dir = journalDir(dataDir);
@@ -691,7 +886,12 @@ async function journalTrips(
   dataDir: string,
   config: EdgeStatsConfig,
   store: Store | null,
-): Promise<{ trips: JournalTrip[]; settings: JournalSettings; fills: number }> {
+): Promise<{
+  trips: JournalTrip[];
+  byId: Map<string, JournalTrip>;
+  settings: JournalSettings;
+  fills: number;
+}> {
   const key = tripsKey(dataDir, config);
   let cached = tripsCache;
   if (cached?.key !== key) {
@@ -706,9 +906,14 @@ async function journalTrips(
     };
     tripsCache = cached;
   }
+  const xKey = store ? `${key}|${resolve(store.dataDir)}|${store.barsVersion}` : `${key}|none`;
+  const viewKey = `${xKey}|${stamp(join(journalDir(dataDir), "notes.json"))}`;
+  if (viewTripsCache?.key === viewKey) {
+    const v = viewTripsCache;
+    return { trips: v.trips, byId: v.byId, settings: cached.settings, fills: cached.fills };
+  }
   let trips = withNotes(cached.trips, loadNotes(dataDir));
   if (store) {
-    const xKey = `${key}|${resolve(store.dataDir)}|${store.barsVersion}`;
     if (excursionCache?.key !== xKey) {
       const measured = await enrichExcursions(store, config, trips);
       excursionCache = {
@@ -724,7 +929,9 @@ async function journalTrips(
       return x ? { ...t, ...x } : t;
     });
   }
-  return { trips, settings: cached.settings, fills: cached.fills };
+  const index = new Map(trips.map((t) => [t.id, t]));
+  viewTripsCache = { key: viewKey, trips, byId: index };
+  return { trips, byId: index, settings: cached.settings, fills: cached.fills };
 }
 
 /**
@@ -763,8 +970,8 @@ export async function findTrip(
   store: Store | null,
   tripId: string,
 ): Promise<{ trip: JournalTrip; settings: JournalSettings } | null> {
-  const { trips, settings } = await journalTrips(dataDir, config, store);
-  const trip = trips.find((t) => t.id === tripId);
+  const { byId, settings } = await journalTrips(dataDir, config, store);
+  const trip = byId.get(tripId);
   return trip ? { trip, settings } : null;
 }
 
@@ -860,16 +1067,21 @@ function tripSpan(
 
 /**
  * The bars to send when the span holds more than TRIP_MAX_BARS: the ones
- * ending a few bars after the trade, so the trade is always drawn and the
- * rest of the room goes to the time before it (what led to the trade).
+ * ending a few bars after the trade, so the trade is drawn whole and the
+ * rest of the room goes to the time before it (what led to the trade). A
+ * trade longer than the limit itself starts the window a few bars before
+ * its entry instead, so its entry always shows.
  */
 function keepAroundTrade<T extends Record<string, unknown>>(rows: T[], trip: JournalTrip): T[] {
   if (rows.length <= TRIP_MAX_BARS) return rows;
   const exit = trip.exitTs ?? trip.entryTs;
   let exitIdx = rows.findIndex((r) => (asNum(r.ts) ?? 0) > exit);
   if (exitIdx === -1) exitIdx = rows.length;
+  let entryIdx = rows.findIndex((r) => (asNum(r.ts) ?? 0) > trip.entryTs) - 1;
+  if (entryIdx < 0) entryIdx = 0;
   const end = Math.min(rows.length, exitIdx + TRIP_PAD_BARS);
-  const start = Math.max(0, end - TRIP_MAX_BARS);
+  let start = Math.max(0, end - TRIP_MAX_BARS);
+  if (start > entryIdx) start = Math.max(0, entryIdx - TRIP_PAD_BARS);
   return rows.slice(start, start + TRIP_MAX_BARS);
 }
 

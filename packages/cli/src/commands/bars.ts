@@ -55,7 +55,8 @@ export interface BarCoverage {
 
 export interface BarsImportResult {
   files: SavedProfitExport[];
-  errors: { name: string; error: string }[];
+  /** Files refused: the reason, and the original error for the server to vet. */
+  errors: { name: string; error: string; cause?: unknown }[];
   symbols: BarSymbolResult[];
   coverage: BarCoverage[];
 }
@@ -137,7 +138,11 @@ async function importBarFilesNow(
     try {
       saved.push(saveProfitExport(ctx.dataDir, f.name, f.bytes, dirFor));
     } catch (err) {
-      errors.push({ name: f.name, error: err instanceof Error ? err.message : String(err) });
+      errors.push({
+        name: f.name,
+        error: err instanceof Error ? err.message : String(err),
+        cause: err,
+      });
     }
   }
 

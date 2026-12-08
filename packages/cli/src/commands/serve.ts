@@ -5,7 +5,8 @@
   when present; the API is the same core surface the MCP server exposes.
 */
 import { existsSync, readFileSync } from "node:fs";
-import { join, normalize } from "node:path";
+import { isIP } from "node:net";
+import { basename, isAbsolute, join, normalize } from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import type { Context } from "hono";
@@ -44,10 +45,13 @@ import { importBarFiles } from "./bars";
 import { packagedDataRoot } from "../context";
 
 /*
-  Upload caps. A Profit 1-minute export of a contract's whole life is about
-  3.5 MB (WINZ26, two years); 20 MB per file leaves room for several
-  years in one file, and 120 MB per request for a batch of them (base64
-  adds a third).
+  Upload caps. A Profit 1-minute export of about 50,000 bars (a contract's
+  liquid months) is about 3.5 MB; 20 MB per file leaves room for a
+  continuous series over several years. A request carries files in base64,
+  which adds a third: 120 MB holds about 90 MB of files, and the page stops
+  a batch at 85 MB. A statement is text (20 million characters); its
+  request is capped at 45 MB because JSON escaping can double some
+  characters.
 */
 const BARS_FILE_MAX_BYTES = 20_000_000;
 const BARS_IMPORT_MAX_FILES = 20;
@@ -143,39 +147,73 @@ const sessionBarsQuerySchema = z.object({
   context: z.coerce.number().int().min(0).max(SESSION_BARS_MAX_CONTEXT).optional(),
 });
 
-/** The host name of an Origin header, or "" when it is not a URL ("null", garbage). */
-function originHost(origin: string): string {
+/** An Origin header as a URL, or null when it is not one ("null", garbage). */
+function originUrl(origin: string): URL | null {
   try {
-    return new URL(origin).hostname;
+    return new URL(origin);
   } catch {
-    return "";
+    return null;
   }
 }
 
 /** Wildcard bind addresses: the user chose to serve beyond this machine. */
 const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "[::]"]);
 
-export function buildApp(ctx: CliContext): Hono {
+/** An IP address written as such (a DNS-rebinding page can only use a name). */
+function isLiteralIp(host: string): boolean {
+  return isIP(host.replace(/^\[|\]$/g, "")) !== 0;
+}
+
+/**
+ * A failure's message for the browser. Node's own file and network errors
+ * (they carry a `code` like ENOENT and often a path on this machine) become
+ * a sentence pointing at the terminal, where the full error is printed; the
+ * engine's own messages, which say what was wrong with the input, pass.
+ */
+export function publicMessage(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (!(err instanceof Error) || (typeof code === "string" && /^E[A-Z]+$/.test(code))) {
+    console.error(err);
+    return "the server could not read or write a file; the details are in the terminal running edgestats serve";
+  }
+  return err.message;
+}
+
+/**
+ * The API for one `serve`. `bindHost` is the address the server listens on
+ * (the --host flag or serve.host); it decides who may read.
+ */
+export function buildApp(ctx: CliContext, bindHost: string = ctx.config.serve.host): Hono {
   const app = new Hono();
-  const allowedHosts = new Set([...LOCAL_HOSTS, ctx.config.serve.host]);
-  const servesBeyondLocalhost = WILDCARD_HOSTS.has(ctx.config.serve.host);
+  const allowedHosts = new Set([...LOCAL_HOSTS, bindHost]);
+  const servesBeyondLocalhost = WILDCARD_HOSTS.has(bindHost);
 
   /*
     The API holds your trades and writes files in your data directory, and
     any website you visit can send requests to 127.0.0.1. So:
-    - a request must be addressed to a local host name (a DNS-rebinding
-      page addresses its own name); reads skip this only when serve.host
-      is a wildcard address, i.e. you chose to serve your network;
-    - CORS lets only a localhost page read responses (exact host name:
-      http://localhost.example.com is not localhost);
-    - every write (any method but GET/HEAD/OPTIONS) takes only JSON (which
-      makes a browser send a CORS preflight other origins fail) and only
-      from a localhost page.
+    - a request must be addressed to a local host name or the bind address
+      (a DNS-rebinding page addresses its own name); when the bind address
+      is a wildcard (you chose to serve your network) reads also answer on
+      any IP address, never on a name;
+    - a page may only read responses or write from its own origin, which
+      must be on a localhost name: same host name and same port as the
+      request (the dashboard served here, or the Vite dev server that
+      proxies to it). Another program on another localhost port is turned
+      away, and http://localhost.example.com is not localhost;
+    - every write (any method but GET/HEAD/OPTIONS) takes only JSON, which
+      makes a browser send a CORS preflight that other origins fail.
   */
+  const sameLocalOrigin = (origin: string, requestUrl: string): boolean => {
+    const o = originUrl(origin);
+    if (o === null || !LOCAL_HOSTS.has(o.hostname)) return false;
+    const req = new URL(requestUrl);
+    return o.host === req.host;
+  };
   app.use("/api/*", async (c, next) => {
     const host = new URL(c.req.url).hostname;
     const write = c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS";
-    if (!allowedHosts.has(host) && (write || !servesBeyondLocalhost)) {
+    const known = allowedHosts.has(host);
+    if (!known && (write || !servesBeyondLocalhost || !isLiteralIp(host))) {
       return c.json({ error: "the API only answers on a local host name" }, 403);
     }
     if (write) {
@@ -184,8 +222,8 @@ export function buildApp(ctx: CliContext): Hono {
         return c.json({ error: "API writes take application/json" }, 415);
       }
       const origin = c.req.header("origin");
-      if (origin !== undefined && !LOCAL_HOSTS.has(originHost(origin))) {
-        return c.json({ error: "API writes are only accepted from a localhost page" }, 403);
+      if (origin !== undefined && !sameLocalOrigin(origin, c.req.url)) {
+        return c.json({ error: "API writes are only accepted from this dashboard's page" }, 403);
       }
     }
     await next();
@@ -193,7 +231,7 @@ export function buildApp(ctx: CliContext): Hono {
   app.use(
     "/api/*",
     cors({
-      origin: (origin) => (LOCAL_HOSTS.has(originHost(origin)) ? origin : undefined),
+      origin: (origin, c) => (sameLocalOrigin(origin, c.req.url) ? origin : undefined),
     }),
   );
 
@@ -314,7 +352,7 @@ export function buildApp(ctx: CliContext): Hono {
       return c.json({ settings: saveJournalSettings(ctx.dataDir, patch) });
     } catch (err) {
       if (err instanceof z.ZodError) throw err;
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      return c.json({ error: publicMessage(err) }, 400);
     }
   });
   app.post("/api/journal/import", async (c) => {
@@ -328,7 +366,7 @@ export function buildApp(ctx: CliContext): Hono {
         ...(body.decimal !== undefined ? { decimal: body.decimal } : {}),
       });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      return c.json({ error: publicMessage(err) }, 400);
     }
     const fills = toJournalFills(parsed.fills, {
       source: `${body.filename.replace(/[^\w.\- ]/g, "_")} (${parsed.contentHash})`,
@@ -356,10 +394,22 @@ export function buildApp(ctx: CliContext): Hono {
 
   app.post("/api/bars/import", async (c) => {
     const body = barsImportSchema.parse(await c.req.json());
-    const result = await importBarFiles(
+    const imported = await importBarFiles(
       ctx,
       body.files.map((f) => ({ name: f.name, bytes: Buffer.from(f.base64, "base64") })),
     );
+    // A file saved outside the data directory (a symbol's own export
+    // folder) is named, not located: the browser has no use for the path.
+    const result = {
+      ...imported,
+      files: imported.files.map((f) =>
+        isAbsolute(f.savedAs) ? { ...f, savedAs: basename(f.savedAs) } : f,
+      ),
+      errors: imported.errors.map((e) => ({
+        name: e.name,
+        error: e.cause !== undefined ? publicMessage(e.cause) : e.error,
+      })),
+    };
     if (result.files.length === 0) {
       // Nothing usable: the reasons travel as the error too, so a client that
       // only reads `error` still says what was wrong with the file.
@@ -418,7 +468,7 @@ export function buildApp(ctx: CliContext): Hono {
 }
 
 export function startServer(ctx: CliContext, port: number, host: string): void {
-  const app = buildApp(ctx);
+  const app = buildApp(ctx, host);
   serve({ fetch: app.fetch, port, hostname: host }, (info) => {
     console.log(`edge-stats serving on http://${host}:${info.port}`);
     console.log(`  dashboard  http://${host}:${info.port}/`);

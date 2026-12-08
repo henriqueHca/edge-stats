@@ -67,7 +67,7 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
   const tagged = await refreshTradeTagsFromJournal(ctx.store, ctx.config);
 
   console.log(
-    `${pc.bold("journal import")}  ${result.added} new fill(s), ${result.duplicates} already in the journal · ${result.total} total`,
+    `${pc.bold("journal import")}  ${result.added} new fill(s), ${result.duplicates} already in the journal${result.updated > 0 ? `, ${result.updated} order(s) updated (they were partly filled)` : ""} · ${result.total} total`,
   );
   console.log(
     pc.dim(
@@ -89,16 +89,29 @@ export async function runJournalImport(ctx: CliContext, opts: JournalImportOptio
   }
   const problems = parsed.skipped.filter((s) => s.reason !== "order not executed");
   for (const r of result.replaced) {
+    const notes = [
+      r.notesMoved > 0 ? `${r.notesMoved} note(s) moved along` : "",
+      r.notesLost > 0
+        ? `${r.notesLost} note(s) found no matching trade and need redoing (kept in notes.json)`
+        : "",
+    ].filter((x) => x !== "");
     console.log(
-      pc.yellow(
-        `  ${r.symbol} ${r.date}: replaced ${r.removed} fill(s) from a less precise export with ${r.added} from this file${r.notesLost > 0 ? ` (${r.notesLost} note(s) were on the replaced trades)` : ""}`,
+      (r.notesLost > 0 ? pc.yellow : pc.dim)(
+        `  ${r.symbol} ${r.date}: ${r.removed} fill(s) imported before (less precise, or a trade caught still open) gave way to ${r.added > 0 ? `${r.added} from this file covering the same trades` : "this file's"}${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
       ),
     );
   }
   for (const k of result.kept) {
     console.log(
+      pc.dim(
+        `  ${k.symbol} ${k.date}: the journal already has these trades from a more precise or more complete export; left out ${k.skipped} fill(s) of this file`,
+      ),
+    );
+  }
+  for (const c of result.conflicts) {
+    console.log(
       pc.yellow(
-        `  ${k.symbol} ${k.date}: already in the journal from a more precise export; left out ${k.skipped} fill(s) of this file`,
+        `  ${c.symbol} ${c.date}: ${c.trades} trade(s) of this file overlap in time a trade from another kind of export without matching it (side, quantity or times differ); both kept: check the day is not counted twice`,
       ),
     );
   }

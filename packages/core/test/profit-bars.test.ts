@@ -225,12 +225,24 @@ describe("bar size of an export", () => {
         /not an asset code/,
       );
     }
-    expect(parseProfitBars("WIN$N;01/12/2026;10:00:00;1,00;1,00;1,00;1,00;0;1").root).toBe("WIN");
+    expect(
+      parseProfitBars(
+        "WIN$N;01/12/2026;10:01:00;1,00;1,00;1,00;1,00;0;1\nWIN$N;01/12/2026;10:00:00;1,00;1,00;1,00;1,00;0;1",
+      ).root,
+    ).toBe("WIN");
   });
 
   it("warns when the contracts column is missing", () => {
-    const p = parseProfitBars("WINZ26;01/12/2026;10:00:00;1,00;1,00;1,00;1,00");
+    const p = parseProfitBars(
+      "WINZ26;01/12/2026;10:01:00;1,00;1,00;1,00;1,00\nWINZ26;01/12/2026;10:00:00;1,00;1,00;1,00;1,00",
+    );
     expect(p.warnings).toHaveLength(1);
+  });
+
+  it("refuses an export whose bar size cannot be read (a single bar)", () => {
+    expect(() => parseProfitBars("WINZ26;01/12/2026;09:00:00;1,00;1,00;1,00;1,00;0;1")).toThrow(
+      /bar size cannot be read/,
+    );
   });
 });
 
@@ -252,6 +264,13 @@ describe("the import folder and the store", () => {
       const full = saveProfitExport(dataDir, "full.csv", readFileSync(fixture));
       expect(full.superseded).toBe(1);
       expect(readdirSync(join(dataDir, "imports", "profit"))).toHaveLength(1);
+      // the shorter export arriving after the fuller one (an old file found in
+      // Downloads, or a batch in alphabetical order) removes nothing: same
+      // dates, but it does not hold the fuller one's bars
+      expect(
+        saveProfitExport(dataDir, "early-again.csv", Buffer.from(early, "latin1")).superseded,
+      ).toBe(0);
+      expect(readdirSync(join(dataDir, "imports", "profit"))).toHaveLength(2);
 
       const config = configSchema.parse({
         dataDir,
@@ -281,6 +300,25 @@ describe("the import folder and the store", () => {
         await expect(syncSymbols(store, broken)).rejects.toThrow();
         const n = await store.one("SELECT count(*) AS n FROM bars WHERE symbol = 'WIN'");
         expect(Number(n?.n)).toBe(37);
+        // a folder that moved (a typo, an unplugged drive) reads as no bars:
+        // the stored ones stay
+        const moved = configSchema.parse({
+          dataDir,
+          symbols: [
+            {
+              symbol: "WIN",
+              adapter: "profit",
+              assetClass: "future",
+              exchange: "B3",
+              tf: "1m",
+              adapterOptions: { path: "no-such-folder" },
+            },
+          ],
+        });
+        await expect(syncSymbols(store, moved)).rejects.toThrow(/returned no bars/);
+        const still = await store.one("SELECT count(*) AS n FROM bars WHERE symbol = 'WIN'");
+        expect(Number(still?.n)).toBe(37);
+        expect(store.barTimeframes("WIN~WINZ26")).toEqual(["1m"]);
         // a symbol name never reaches outside bars/
         await expect(store.dropSymbolBars("../..")).rejects.toThrow(/not a valid symbol/);
         expect(() => store.barTimeframes("a/../../b")).toThrow(/not a valid symbol/);

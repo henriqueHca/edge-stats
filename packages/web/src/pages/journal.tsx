@@ -62,7 +62,13 @@ const GROUPS: { id: JournalGroupBy; label: string }[] = [
 /** Same string as NO_SETUP in core (journal/trips.ts); the web build takes only types from core. */
 const NO_SETUP = "(sem setup)";
 
-/* Upload limits, as the server enforces them (cli/src/commands/serve.ts). */
+/*
+  Upload limits, as the server enforces them (cli/src/commands/serve.ts):
+  20 bar files of up to 20 MB each, and one request of at most 120 MB.
+  Files travel as base64 (4 bytes for every 3) inside JSON, so 120 MB of
+  request holds about 90 MB of files; 85 leaves room for the JSON around
+  them. A statement travels as text, at most 20 million characters.
+*/
 const BARS_FILE_MAX_MB = 20;
 const BARS_MAX_FILES = 20;
 const BARS_TOTAL_MAX_MB = 85;
@@ -125,6 +131,16 @@ const MESSAGE_PT: [RegExp, string | ((...m: string[]) => string)][] = [
     "esta exportação não tem horário (candles diários): exporte o gráfico em 1, 5, 15 ou 60 minutos",
   ],
   [
+    /this export has (\d+) bar\(s\) and no two within 4 hours.*/,
+    (_, n) =>
+      `esta exportação tem ${n} candle(s) e nenhum par próximo, então o tamanho do candle não pode ser lido: exporte um trecho maior do gráfico intradiário`,
+  ],
+  [
+    /the source of (\S+) returned no bars.*/,
+    (_, sym) =>
+      `nenhum candle de ${sym} foi lido (a pasta das exportações mudou ou está vazia?); os candles que já estavam guardados foram mantidos`,
+  ],
+  [
     /not a Profit chart export.*/,
     "não parece uma exportação de gráfico do Profit: as linhas deveriam ser como WINZ26;01/12/2026;18:24:00;175120,00;…",
   ],
@@ -178,12 +194,14 @@ function JErrorNote({ error, compact }: { error: Error; compact?: boolean }) {
 
 /**
  * A decimal number typed the Brazilian way or the other: 87,5 and 87.5
- * both read as 87.5. Thousand separators are refused rather than guessed
- * (1.000 could be one or a thousand). Null when the text is not a number.
+ * both read as 87.5. A dot before groups of exactly three digits (1.000,
+ * 10.000) is refused rather than guessed: a Brazilian means a thousand,
+ * the other way one. Null when the text is not a number.
  */
 function parseDecimal(text: string): number | null {
   const t = text.trim();
   if (!/^(\d+([.,]\d*)?|[.,]\d+)$/.test(t)) return null;
+  if (/^\d{1,3}(\.\d{3})+$/.test(t)) return null;
   const n = Number(t.replace(",", "."));
   return Number.isFinite(n) ? n : null;
 }
@@ -573,8 +591,11 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
                 r.notesLost > 0 ? "text-warning" : "text-muted-foreground",
               )}
             >
-              {r.symbol} em {fmtDate(r.date)}: {r.removed} execuções importadas antes, de um arquivo
-              menos detalhado, deram lugar às {r.added} deste arquivo, que cobrem os mesmos horários
+              {r.symbol} em {fmtDate(r.date)}: {r.removed} execuções importadas antes (de um arquivo
+              menos detalhado, ou de um trade que ainda estava aberto na exportação) deram lugar
+              {r.added > 0
+                ? ` às ${r.added} deste arquivo, que cobrem os mesmos trades`
+                : " aos trades deste arquivo"}
               {r.notesMoved > 0 ? `; ${r.notesMoved} anotação(ões) foram junto` : ""}
               {r.notesLost > 0
                 ? `; ${r.notesLost} anotação(ões) não acharam o trade correspondente e precisam ser refeitas`
@@ -584,9 +605,16 @@ function ImportReport({ result, onClose }: { result: JournalImportResult; onClos
           ))}
           {result.kept.map((k) => (
             <div key={`k-${k.symbol}-${k.date}`} className="mt-2 text-xs text-muted-foreground">
-              {k.symbol} em {fmtDate(k.date)}: esses horários já estão no diário vindos de uma lista
-              de ordens, que é mais detalhada; deixei de fora as {k.skipped} execuções deste arquivo
+              {k.symbol} em {fmtDate(k.date)}: esses trades já estão no diário, vindos de um arquivo
+              mais detalhado ou mais completo; deixei de fora as {k.skipped} execuções deste arquivo
               para não contar em dobro.
+            </div>
+          ))}
+          {(result.conflicts ?? []).map((c) => (
+            <div key={`c-${c.symbol}-${c.date}`} className="mt-2 text-xs text-warning">
+              {c.symbol} em {fmtDate(c.date)}: {c.trades} trade(s) deste arquivo se sobrepõem no
+              tempo a trades de outro tipo de exportação, mas não batem (lado, quantidade ou horário
+              diferentes). Mantive os dois: confira se o dia não está contando um trade em dobro.
             </div>
           ))}
           {result.skipped.some((s) => s.reason === "order not executed") ? (
@@ -868,7 +896,7 @@ function TripEditor({
             value={note.stopPoints}
             placeholder="ex.: 100 ou 87,5"
             valid={(n) => n > 0}
-            invalidText="o stop é um número maior que zero, com vírgula ou ponto nos decimais"
+            invalidText="o stop é um número maior que zero, sem ponto de milhar (10000, não 10.000) e com vírgula nos decimais"
             onChange={(n) => {
               setStopInvalid(n === null);
               update({ stopPoints: n ?? undefined });
@@ -917,7 +945,7 @@ function TripEditor({
         {state === "saved" ? <span className="text-xs text-success">✓ salvo</span> : null}
         {stopInvalid ? (
           <span className="text-xs text-warning">
-            corrija o stop: um número maior que zero (ex.: 100 ou 87,5)
+            corrija o stop: um número maior que zero, sem ponto de milhar (ex.: 100, 87,5 ou 10000)
           </span>
         ) : null}
         {error ? <JErrorNote error={error} compact /> : null}
@@ -1071,11 +1099,14 @@ function TripDetail({
   settings,
   onClose,
   onSaved,
+  scrollIntoView,
 }: {
   trip: JournalTrip;
   settings: JournalSettings;
   onClose: () => void;
   onSaved: () => void;
+  /** Scroll the detail into view when it opens. */
+  scrollIntoView: boolean;
 }) {
   const [tf, setTf] = useState<string | null>(() => readPref(TF_PREF));
   const [chartWindow, setChartWindow] = useState<ChartWindow>(
@@ -1088,10 +1119,15 @@ function TripDetail({
   );
   const tz = settings.timeZone;
   const panel = useRef<HTMLDivElement>(null);
-  // A trade picked far down the table: bring its chart into view (on a
-  // phone the detail is screens above the row).
+  // Bring the chart into view when asked (see JournalPage) and it is off
+  // screen; otherwise leave the page where it is.
   useEffect(() => {
-    panel.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    const el = panel.current;
+    if (!el || !scrollIntoView) return;
+    const top = el.getBoundingClientRect().top;
+    if (top < 0 || top > window.innerHeight * 0.6) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   }, []);
   // The size the toolbar marks and steps from: the one asked for while it
   // loads or when it has candles, else the one the server fell back to.
@@ -1439,7 +1475,16 @@ export function JournalPage() {
   const [shown, setShown] = useState(TABLE_PAGE);
   const queryKey = JSON.stringify(query);
   useEffect(() => setShown(TABLE_PAGE), [queryKey]);
-  const onSelect = useCallback((id: string) => setSelected((s) => (s === id ? null : id)), []);
+  // Opening a trade scrolls to its chart on a phone (it is screens above
+  // the row) and for the first trade opened; going through trades one
+  // after another on a wide screen keeps the table where it is.
+  const scrollToDetail = useRef(true);
+  const onSelect = useCallback((id: string) => {
+    setSelected((s) => {
+      scrollToDetail.current = s === null || window.matchMedia("(max-width: 1023px)").matches;
+      return s === id ? null : id;
+    });
+  }, []);
 
   return (
     <div>
@@ -1682,6 +1727,7 @@ export function JournalPage() {
           {trip ? (
             <TripDetail
               key={trip.id}
+              scrollIntoView={scrollToDetail.current}
               trip={trip}
               settings={data.settings}
               onClose={() => setSelected(null)}

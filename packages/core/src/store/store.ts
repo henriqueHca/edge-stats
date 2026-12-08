@@ -21,7 +21,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { BAR_SERIES_NAME } from "../config";
 import { createHash, randomUUID } from "node:crypto";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
@@ -326,10 +326,16 @@ export class Store {
   /**
    * Rebuild a symbol's bars without ever leaving it half-written: `fill`
    * ingests into a staging folder (pass the folder to ingestBars), and only
-   * when it finishes are the symbol's folders swapped for the new ones. If
-   * `fill` throws, the stored bars are untouched. The staging folder lives
-   * in tmp/, beside bars/ in the data dir (a rename, not a copy, and outside
-   * the bars view's glob so no read sees a half-built series).
+   * when it finishes are the symbol's folders swapped for the new ones.
+   * - If `fill` throws, the stored bars are untouched.
+   * - If `fill` produced no bars while the symbol has some (a folder that
+   *   moved or emptied, every file unreadable), the stored bars are kept
+   *   and this throws: an empty source never wipes a symbol.
+   * - The old folders are moved aside, the new ones moved in, and the old
+   *   ones deleted last; a failed move puts the old ones back.
+   * Staging and the set-aside folders live in tmp/, beside bars/ in the
+   * data dir (renames, not copies, outside the bars view's glob so no read
+   * sees a half-built series).
    */
   async rebuildSymbolBars(
     symbol: string,
@@ -337,21 +343,52 @@ export class Store {
   ): Promise<void> {
     this.symbolDir(symbol);
     const staging = join(this.tmpDir, `rebuild-${randomUUID()}`);
+    const aside = join(this.tmpDir, `previous-${randomUUID()}`);
     mkdirSync(staging, { recursive: true });
+    let failed = false;
+    let failure: unknown;
     try {
       await fill(staging);
       const built = readdirSync(staging).filter(
         (name) => name === `symbol=${symbol}` || name.startsWith(`symbol=${symbol}~`),
       );
-      for (const dir of this.symbolFamilyDirs(symbol))
-        rmSync(dir, { recursive: true, force: true });
-      for (const name of built) {
-        renameSync(join(staging, name), this.symbolDir(name.slice("symbol=".length)));
+      const current = this.symbolFamilyDirs(symbol).filter((dir) => existsSync(dir));
+      if (built.length === 0 && current.length > 0) {
+        throw new Error(
+          `the source of ${symbol} returned no bars; its stored bars were kept (check that its export files are where the config says)`,
+        );
       }
-    } finally {
-      rmSync(staging, { recursive: true, force: true });
-      await this.refreshBarsView();
+      mkdirSync(aside, { recursive: true });
+      const moved: string[] = [];
+      const placed: string[] = [];
+      try {
+        for (const dir of current) {
+          renameSync(dir, join(aside, basename(dir)));
+          moved.push(dir);
+        }
+        for (const name of built) {
+          const target = this.symbolDir(name.slice("symbol=".length));
+          renameSync(join(staging, name), target);
+          placed.push(target);
+        }
+      } catch (err) {
+        for (const dir of placed) rmSync(dir, { recursive: true, force: true });
+        for (const dir of moved) renameSync(join(aside, basename(dir)), dir);
+        throw err;
+      }
+    } catch (err) {
+      failed = true;
+      failure = err;
     }
+    rmSync(staging, { recursive: true, force: true });
+    rmSync(aside, { recursive: true, force: true });
+    try {
+      await this.refreshBarsView();
+    } catch (err) {
+      // Never hide the error that got us here behind this one.
+      if (!failed) throw err;
+    }
+    if (failed) throw failure;
   }
 
   /** Drop one bar size of a symbol (the `sync --full` path). */

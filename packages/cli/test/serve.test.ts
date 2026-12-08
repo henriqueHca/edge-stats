@@ -9,7 +9,7 @@ import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import {
   Store,
@@ -22,7 +22,7 @@ import {
   type TripBarsResult,
   type SessionBarsResult,
 } from "@luxalgo/edge-stats";
-import { buildApp } from "../src/commands/serve";
+import { buildApp, publicMessage } from "../src/commands/serve";
 import type { CliContext } from "../src/context";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -30,6 +30,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
 let dataDir: string;
 let store: Store;
 let app: Hono;
+let appCtx: CliContext;
 
 beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "edge-stats-serve-"));
@@ -76,6 +77,7 @@ beforeAll(async () => {
     presets: loadPresets(join(dataDir, "presets")),
   };
   app = buildApp(ctx);
+  appCtx = ctx;
 }, 120_000);
 
 afterAll(async () => {
@@ -300,9 +302,10 @@ describe("trade journal API", () => {
       body: JSON.stringify({ tags: ["x"] }),
     });
     expect(res.status).toBe(403);
+    // Through the Vite dev server: the page and the request share localhost:5173.
     const local = await send(
       "PUT",
-      "/api/journal/settings",
+      "http://localhost:5173/api/journal/settings",
       { tags: ["Seguiu o plano"] },
       {
         "content-type": "application/json",
@@ -310,6 +313,14 @@ describe("trade journal API", () => {
       },
     );
     expect(local.status).toBe(200);
+    // Another program on another localhost port is not this dashboard.
+    const otherPort = await send(
+      "PUT",
+      "http://localhost:3343/api/journal/settings",
+      { tags: ["x"] },
+      { "content-type": "application/json", origin: "http://localhost:8080" },
+    );
+    expect(otherPort.status).toBe(403);
   });
 
   it("guards every API write the same way, the bars import included", async () => {
@@ -350,10 +361,41 @@ describe("trade journal API", () => {
       const res = await app.request("/api/journal", { headers: { origin } });
       expect(res.headers.get("access-control-allow-origin")).toBeNull();
     }
-    const local = await app.request("/api/journal", {
+    const local = await app.request("http://localhost:5173/api/journal", {
       headers: { origin: "http://localhost:5173" },
     });
     expect(local.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    const otherPort = await app.request("http://localhost:3343/api/journal", {
+      headers: { origin: "http://localhost:8080" },
+    });
+    expect(otherPort.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it("on a wildcard bind answers reads on IP addresses only, and writes still only locally", async () => {
+    const lan = buildApp(appCtx, "0.0.0.0");
+    expect((await lan.request("http://192.168.0.10:3343/api/health")).status).toBe(200);
+    expect((await lan.request("http://[fe80::1]:3343/api/health")).status).toBe(200);
+    // A DNS-rebinding page can only use a name.
+    expect((await lan.request("http://evil.example:3343/api/health")).status).toBe(403);
+    const write = await lan.request("http://192.168.0.10:3343/api/journal/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tags: ["x"] }),
+    });
+    expect(write.status).toBe(403);
+    // The flag, not the config file, decides: the default app stays local.
+    expect((await app.request("http://192.168.0.10:3343/api/health")).status).toBe(403);
+  });
+
+  it("keeps file-system errors, and their paths, out of the browser", () => {
+    const err = Object.assign(new Error("ENOENT: no such file, open '/home/someone/x'"), {
+      code: "ENOENT",
+    });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(publicMessage(err)).not.toMatch(/home/);
+    expect(spy).toHaveBeenCalledWith(err);
+    spy.mockRestore();
+    expect(publicMessage(new Error("no header found"))).toBe("no header found");
   });
 
   it("refuses a request body over the limit before reading it", async () => {

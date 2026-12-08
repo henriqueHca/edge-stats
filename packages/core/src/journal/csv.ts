@@ -157,7 +157,8 @@ const ALIASES = {
   ],
   date: ["data", "data execucao", "data do negocio", "data negocio", "data pregao", "date"],
   time: ["hora", "horario", "hora execucao"],
-  // Order lists: the order's id and account, so a re-export recognizes it.
+  // Order lists: the order's id and account, so a re-export recognizes it
+  // (read only in an order list: status and executed-quantity columns).
   orderId: ["clordid", "id ordem", "id da ordem", "numero ordem", "order id", "orderid"],
   account: ["conta", "account"],
   // Round-trip layout.
@@ -513,6 +514,13 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
   const fees = feeColumns(headers);
   // Order lists carry every order; a cancelled or rejected one has no fill.
   const statusIdx = headers.indexOf("status");
+  // An order list holds one row per order, its executed quantity growing as
+  // it fills, so its order id names one row: a re-export updates it. In a
+  // file of executions an order id repeats on every partial fill, so it is
+  // not read there (each execution is its own fill).
+  const quantityHeader =
+    layout.layout === "fills" ? (headers[layout.cols.quantity ?? -1] ?? "") : "";
+  const orderList = statusIdx >= 0 && /exec/.test(quantityHeader);
   if (fees.length > 0) columns.fee = fees.map((i) => rawHeaders[i]).join(" + ");
 
   const fills: TradeFill[] = [];
@@ -566,7 +574,7 @@ export function parseFillsCsv(text: string, opts: ParseFillsOptions = {}): Parse
         skip(`timestamp '${stamp ?? ""}' not recognized`);
         continue;
       }
-      const order = at(cells, c.orderId)?.trim() ?? "";
+      const order = orderList ? (at(cells, c.orderId)?.trim() ?? "") : "";
       const account = at(cells, c.account)?.trim() ?? "";
       fills.push({
         symbol,

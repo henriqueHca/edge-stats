@@ -519,7 +519,8 @@ journal
       const toNums = (pairs: string[], flag: string, positive: boolean) => {
         const out: Record<string, number> = {};
         for (const [k, v] of pairs.map(splitPair)) {
-          const n = Number(v);
+          // Number("") is 0: an empty value is a typo, not a cost of zero.
+          const n = v.trim() === "" ? Number.NaN : Number(v);
           if (!Number.isFinite(n) || (positive ? n <= 0 : n < 0))
             fail(
               `${flag} wants SYM=${positive ? "a number above 0" : "a number, 0 or more"} (decimal point, e.g. WIN=0.2), got '${k}=${v}'`,
