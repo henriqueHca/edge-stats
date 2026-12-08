@@ -145,6 +145,13 @@ function ImportButton({ onDone }: { onDone: (r: JournalImportResult) => void }) 
   );
 }
 
+/** 1m → "1 min", 5m → "5 min", 1h → "1 h". */
+function tfLabel(tf: string): string {
+  const m = /^(\d+)(m|h|d)$/.exec(tf);
+  if (!m) return tf;
+  return `${m[1]} ${m[2] === "m" ? "min" : m[2] === "h" ? "h" : "dia"}`;
+}
+
 function toBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let bin = "";
@@ -188,7 +195,7 @@ function BarsImportButton({ onDone }: { onDone: (r: BarsImportResult) => void })
       <Button
         disabled={busy}
         onClick={() => input.current?.click()}
-        title="Arquivos do Profit: gráfico de 1 minuto → Exportar dados, um arquivo por contrato"
+        title="Arquivos do Profit: gráfico de 1 ou 5 minutos → Exportar dados, um arquivo por contrato"
       >
         <Upload className="size-3.5" aria-hidden="true" />
         {busy ? "importando barras…" : "Importar barras (Profit)"}
@@ -225,6 +232,19 @@ function BarsImportReport({ result, onClose }: { result: BarsImportResult; onClo
               <div key={s.symbol} className="text-xs text-warning">
                 {s.symbol} já está configurado com outra fonte de dados; o arquivo foi guardado, mas
                 não foi usado.
+              </div>
+            ))}
+          {result.symbols
+            .filter((s) => !s.conflict && s.timeframes.length > 0)
+            .map((s) => (
+              <div key={`s-${s.symbol}`} className="stat font-mono text-[11px] text-faint">
+                {s.symbol} guardado:{" "}
+                {s.timeframes
+                  .map(
+                    (t) =>
+                      `${tfLabel(t.tf)} de ${fmtDate(t.from ?? "")} a ${fmtDate(t.to ?? "")} (${t.bars.toLocaleString("pt-BR")} candles)`,
+                  )
+                  .join(" · ")}
               </div>
             ))}
           {result.coverage.map((c) => (
@@ -669,18 +689,26 @@ function TripDetail({
             {trip.mae !== null
               ? ` · contra ${fmtNumber(trip.mae, 1)} pts · a favor ${fmtNumber(trip.mfe, 1)} pts`
               : ""}
+            {trip.mae !== null && trip.excursionTf !== null && trip.excursionTf !== "1m"
+              ? ` (medido em candles de ${tfLabel(trip.excursionTf)}: aproximado)`
+              : ""}
           </div>
           <div className="mt-4">
             {bars.loading ? <Skeleton className="h-64 w-full" /> : null}
             {bars.error ? <ErrorNote error={bars.error} compact /> : null}
             {bars.data && bars.data.bars.length > 0 ? (
-              <TradeChart bars={bars.data.bars} trip={trip} tz={tz} tf={bars.data.tf} />
+              <>
+                <TradeChart bars={bars.data.bars} trip={trip} tz={tz} tf={bars.data.tf} />
+                <div className="stat mt-1 font-mono text-[11px] text-faint">
+                  candles de {tfLabel(bars.data.tf)}
+                </div>
+              </>
             ) : null}
             {bars.data?.note ? (
               <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
                 Sem gráfico: não há barras de {trip.rawSymbols.join("/")} em{" "}
-                {fmtDate(trip.tradeDate)}. No Profit, exporte o gráfico de 1 minuto desse contrato
-                cobrindo esse dia e use <b>Importar barras (Profit)</b>.
+                {fmtDate(trip.tradeDate)}. No Profit, exporte o gráfico de 1 ou 5 minutos desse
+                contrato cobrindo esse dia e use <b>Importar barras (Profit)</b>.
               </div>
             ) : null}
           </div>

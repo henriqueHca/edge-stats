@@ -190,9 +190,7 @@ export interface BarsImportResult {
     symbol: string;
     configured: boolean;
     conflict: string | null;
-    bars: number;
-    from: string | null;
-    to: string | null;
+    timeframes: { tf: string; bars: number; from: string | null; to: string | null }[];
   }[];
   coverage: { symbol: string; trades: number; withBars: number; missingDays: string[] }[];
 }

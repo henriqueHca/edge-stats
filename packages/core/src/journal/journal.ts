@@ -333,36 +333,40 @@ export async function enrichExcursions(
     list.push(t);
     bySymbol.set(t.symbol, list);
   }
-  const extremes = new Map<string, { lo: number; hi: number }>();
+  const extremes = new Map<string, { lo: number; hi: number; tf: string }>();
   for (const [symbol, list] of bySymbol) {
-    const cfg = config.symbols.find((s) => s.symbol === symbol);
-    if (!cfg) continue;
-    const tfMs = tfMillis(cfg.tf);
     const years = new Set<number>();
     for (const t of list) {
       years.add(new Date(t.entryTs).getUTCFullYear());
       years.add(new Date(t.exitTs ?? t.entryTs).getUTCFullYear());
     }
-    const globs = store.barPartitionGlobs(symbol, cfg.tf, [...years]);
-    if (globs.length === 0) continue;
-    const values = list
-      .map(
-        (t) =>
-          `(${sqlStr(t.id)}, ${sqlNum(t.entryTs - tfMs)}, ${sqlNum(t.exitTs ?? t.entryTs)}, ${sqlStr(tradedContracts(t).join(","))})`,
-      )
-      .join(", ");
-    const rows = await store.all(`
-      SELECT t.id AS id, min(b.low) AS lo, max(b.high) AS hi
-      FROM read_parquet([${globs.map((g) => sqlPath(g)).join(", ")}], union_by_name = true) b
-      JOIN (VALUES ${values}) t(id, f, e, c) ON b.ts > t.f AND b.ts <= t.e
-        AND (t.c = '' OR b.contract IS NULL OR list_contains(string_split(t.c, ','), b.contract))
-      GROUP BY t.id
-    `);
-    for (const r of rows) {
-      const id = asStr(r.id);
-      const lo = asNum(r.lo);
-      const hi = asNum(r.hi);
-      if (id !== null && lo !== null && hi !== null) extremes.set(id, { lo, hi });
+    // Finest bar size first: a trade measured on 1-minute bars is not
+    // re-measured on 5-minute ones.
+    for (const tf of store.barTimeframes(symbol)) {
+      const pending = list.filter((t) => !extremes.has(t.id));
+      if (pending.length === 0) break;
+      const globs = store.barPartitionGlobs(symbol, tf, [...years]);
+      if (globs.length === 0) continue;
+      const tfMs = tfMillis(tf);
+      const values = pending
+        .map(
+          (t) =>
+            `(${sqlStr(t.id)}, ${sqlNum(t.entryTs - tfMs)}, ${sqlNum(t.exitTs ?? t.entryTs)}, ${sqlStr(tradedContracts(t).join(","))})`,
+        )
+        .join(", ");
+      const rows = await store.all(`
+        SELECT t.id AS id, min(b.low) AS lo, max(b.high) AS hi
+        FROM read_parquet([${globs.map((g) => sqlPath(g)).join(", ")}], union_by_name = true) b
+        JOIN (VALUES ${values}) t(id, f, e, c) ON b.ts > t.f AND b.ts <= t.e
+          AND (t.c = '' OR b.contract IS NULL OR list_contains(string_split(t.c, ','), b.contract))
+        GROUP BY t.id
+      `);
+      for (const r of rows) {
+        const id = asStr(r.id);
+        const lo = asNum(r.lo);
+        const hi = asNum(r.hi);
+        if (id !== null && lo !== null && hi !== null) extremes.set(id, { lo, hi, tf });
+      }
     }
   }
   return trips.map((t) => {
@@ -370,7 +374,9 @@ export async function enrichExcursions(
     if (!x) return t;
     const up = Math.max(0, x.hi - t.avgEntry);
     const down = Math.max(0, t.avgEntry - x.lo);
-    return t.direction === "long" ? { ...t, mfe: up, mae: down } : { ...t, mfe: down, mae: up };
+    return t.direction === "long"
+      ? { ...t, mfe: up, mae: down, excursionTf: x.tf }
+      : { ...t, mfe: down, mae: up, excursionTf: x.tf };
   });
 }
 
@@ -494,26 +500,37 @@ export async function getTripBars(
   const from = trip.entryTs - TRIP_PAD_MS;
   const to = (trip.exitTs ?? trip.entryTs) + TRIP_PAD_MS;
   const years = [new Date(from).getUTCFullYear(), new Date(to).getUTCFullYear()];
-  const globs = store.barPartitionGlobs(cfg.symbol, cfg.tf, years);
+  const holdFrom = trip.entryTs;
+  const holdTo = trip.exitTs ?? trip.entryTs;
+  // The finest bar size with bars during the trade itself.
   let bars: TripBar[] = [];
-  if (globs.length > 0) {
+  let tf = cfg.tf;
+  for (const size of store.barTimeframes(cfg.symbol)) {
+    const globs = store.barPartitionGlobs(cfg.symbol, size, years);
+    if (globs.length === 0) continue;
+    const sizeMs = tfMillis(size);
     const rows = await store.all(`
       SELECT ts, open, high, low, close
       FROM read_parquet([${globs.map((g) => sqlPath(g)).join(", ")}], union_by_name = true)
       WHERE ts >= ${sqlNum(from)} AND ts <= ${sqlNum(to)} ${contractFilter(trip)}
       ORDER BY ts LIMIT ${TRIP_MAX_BARS}
     `);
-    bars = rows.map((r) => ({
+    const found = rows.map((r) => ({
       ts: asNum(r.ts) ?? 0,
       open: asNum(r.open) ?? 0,
       high: asNum(r.high) ?? 0,
       low: asNum(r.low) ?? 0,
       close: asNum(r.close) ?? 0,
     }));
+    if (found.some((b) => b.ts > holdFrom - sizeMs && b.ts <= holdTo)) {
+      bars = found;
+      tf = size;
+      break;
+    }
   }
   return {
     trip,
-    tf: cfg.tf,
+    tf,
     tz: view.settings.timeZone,
     bars,
     note:

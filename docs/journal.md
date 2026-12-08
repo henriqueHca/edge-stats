@@ -73,7 +73,8 @@ average price and to the millisecond.
   later.
 - Cancelled and rejected orders have no fill; they are counted and left
   out.
-- It covers the days the export covers (Profit's list is usually one day).
+- It covers the days the export covers; Profit exports it for a day or a
+  whole month.
 
 ### Two exports of the same day
 
@@ -114,7 +115,8 @@ history of the mini index read as one symbol. `--map FROM=TO` overrides it.
   B3, bring the bars from Profit with `edgestats bars import` or
   **Importar barras (Profit)** (see [data-sources.md](data-sources.md#profit--b3-bars-from-your-profit-charts));
   the import reports how many trades the bars cover and which days are
-  missing.
+  missing. With 1- and 5-minute bars both imported, each trade is measured
+  on the finest size that covers it, and the trade shows which one.
 - A planned stop in points on a trade's note gives its result in **R**.
 
 ## Statistics

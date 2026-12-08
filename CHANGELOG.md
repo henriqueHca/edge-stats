@@ -8,6 +8,12 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- Profit bars in 5 minutes (or any intraday size) alongside 1 minute: each
+  size is stored as its own series, and the journal draws and measures each
+  trade on the finest size covering it (trips carry `excursionTf`). Bar
+  imports report what is stored per size. `Store.barTimeframes` lists a
+  symbol's bar sizes; rebuild-on-sync sources drop and re-read all of them.
+
 - Journal: Profit order lists import at each order's fill time
   (`Última Atualização`) instead of its creation time, so a bracket's stop
   or target lands when it filled; orders without a fill are counted as such.

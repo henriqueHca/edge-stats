@@ -97,9 +97,7 @@ describe("POST /api/bars/import", () => {
         symbol: "WIN",
         configured: true,
         conflict: null,
-        bars: 37,
-        from: "2026-12-01",
-        to: "2026-12-01",
+        timeframes: [{ tf: "1m", bars: 37, from: "2026-12-01", to: "2026-12-01" }],
       },
     ]);
     // the WINV26 trade is not measured against WINZ26 bars
@@ -119,10 +117,12 @@ describe("POST /api/bars/import", () => {
     // short 180770; bars 09:22-09:24 span 180745 … 181040
     expect(z.mfe).toBe(25);
     expect(z.mae).toBe(270);
+    expect(z.excursionTf).toBe("1m");
     const chart = (await (
       await buildApp(ctx).request(`/api/journal/trips/${z.id}/bars`)
     ).json()) as TripBarsResult;
     expect(chart.bars.length).toBeGreaterThan(20);
+    expect(chart.tf).toBe("1m");
     const v = view.trips.find((t) => t.rawSymbols[0] === "WINV26")!;
     expect(v.mae).toBeNull();
     const none = (await (
@@ -137,7 +137,7 @@ describe("POST /api/bars/import", () => {
       files: [{ name: "again.csv", base64 }],
     });
     expect(again.body.files[0]?.added).toBe(false);
-    expect(again.body.symbols[0]?.bars).toBe(37);
+    expect(again.body.symbols[0]?.timeframes).toMatchObject([{ tf: "1m", bars: 37 }]);
     expect(again.body.symbols[0]?.configured).toBe(false);
 
     const bad = await post<BarsImportResult>("/api/bars/import", {
@@ -146,5 +146,72 @@ describe("POST /api/bars/import", () => {
     expect(bad.status).toBe(400);
     expect(bad.body.errors).toHaveLength(1);
     expect((await post("/api/bars/import", { files: [] })).status).toBe(400);
+  });
+
+  it("keeps 5-minute exports beside 1-minute ones and measures each trade on the finest", async () => {
+    // A 5-minute export of the same contract reaching back to 30/11, where
+    // there are no 1-minute bars, and overlapping 01/12, where there are.
+    const rows: string[] = [];
+    for (const [day, base] of [
+      ["30/11/2026", 179000],
+      ["01/12/2026", 170000],
+    ] as const) {
+      for (let k = 7; k >= 0; k -= 1) {
+        const hh = 10 + Math.floor((k * 5) / 60);
+        const mm = String((k * 5) % 60).padStart(2, "0");
+        const p = base + k * 10;
+        rows.push(`WINZ26;${day};${hh}:${mm}:00;${p},00;${p + 50},00;${p - 50},00;${p},00;0;100`);
+      }
+    }
+    // a trade on 30/11, 10:07 → 10:12 (inside the 10:05 and 10:10 bars)
+    importJournalFills(
+      ctx.dataDir,
+      toJournalFills(
+        [
+          {
+            symbol: "WINZ26",
+            side: "buy",
+            quantity: 1,
+            price: 179060,
+            executedAt: "2026-11-30T10:07:00-03:00",
+          },
+          {
+            symbol: "WINZ26",
+            side: "sell",
+            quantity: 1,
+            price: 179100,
+            executedAt: "2026-11-30T10:12:00-03:00",
+          },
+        ],
+        { source: "test", storeSymbols: [] },
+      ),
+    );
+    const { status, body } = await post<BarsImportResult>("/api/bars/import", {
+      files: [
+        { name: "WINZ26_F_0_5min.csv", base64: Buffer.from(rows.join("\r\n")).toString("base64") },
+      ],
+    });
+    expect(status).toBe(200);
+    expect(body.files[0]).toMatchObject({ contract: "WINZ26", tfMinutes: 5, bars: 16 });
+    expect(body.symbols[0]?.timeframes).toEqual([
+      { tf: "1m", bars: 37, from: "2026-12-01", to: "2026-12-01" },
+      { tf: "5m", bars: 16, from: "2026-11-30", to: "2026-12-01" },
+    ]);
+
+    const view = (await (await buildApp(ctx).request("/api/journal")).json()) as JournalView;
+    const old = view.trips.find((t) => t.tradeDate === "2026-11-30")!;
+    // bar k opens at 10:(5k) at 179000 + 10k, ±50: the 10:05 and 10:10 bars
+    // span 178960 … 179070, so a long from 179060 went 100 against, 10 for
+    expect(old.excursionTf).toBe("5m");
+    expect(old.mae).toBe(100);
+    expect(old.mfe).toBe(10);
+    const chart = (await (
+      await buildApp(ctx).request(`/api/journal/trips/${old.id}/bars`)
+    ).json()) as TripBarsResult;
+    expect(chart.tf).toBe("5m");
+    // 01/12 still reads the 1-minute bars
+    const z = view.trips.find((t) => t.rawSymbols[0] === "WINZ26" && t.tradeDate === "2026-12-01")!;
+    expect(z.excursionTf).toBe("1m");
+    expect(z.mae).toBe(270);
   });
 });

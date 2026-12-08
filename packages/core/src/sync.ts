@@ -78,20 +78,24 @@ async function syncOne(
   };
   requireEnv(ctx, adapter);
 
-  if (full || adapter.rebuildOnSync === true) {
+  const rebuild = adapter.rebuildOnSync === true;
+  if (rebuild) {
+    // The source may hold several bar sizes; all of them are re-read.
+    await store.dropSymbolBars(symbol.symbol);
+    await store.clearWatermark(symbol.symbol, symbol.tf, adapter.id);
+  } else if (full) {
     await store.dropBars(symbol.symbol, symbol.tf);
     await store.clearWatermark(symbol.symbol, symbol.tf, adapter.id);
   }
   const watermark =
-    full || adapter.rebuildOnSync === true
-      ? null
-      : await store.getWatermark(symbol.symbol, symbol.tf, adapter.id);
+    full || rebuild ? null : await store.getWatermark(symbol.symbol, symbol.tf, adapter.id);
 
   let inserted = 0;
   let skipped = 0;
   let maxTs: number | null = watermark;
   for await (const batch of adapter.fetchBars(ctx, { sinceMs: watermark, untilMs })) {
-    const result = await store.ingestBars(batch, maxTs);
+    // A rebuild's batches can step back in time (one series per bar size).
+    const result = await store.ingestBars(batch, rebuild ? null : maxTs);
     inserted += result.inserted;
     skipped += result.skipped;
     if (result.maxTs !== null && (maxTs === null || result.maxTs > maxTs)) maxTs = result.maxTs;

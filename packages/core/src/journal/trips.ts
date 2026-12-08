@@ -182,6 +182,8 @@ export interface JournalTrip extends RoundTrip {
   /** Max adverse / favorable excursion in points per contract, from the store's bars. */
   mae: number | null;
   mfe: number | null;
+  /** The bar size MAE/MFE were measured on (1m, 5m, …); coarser bars give a looser bound. */
+  excursionTf: string | null;
 }
 
 const CONTRACT_CODE = /^([A-Z]{3})[FGHJKMNQUVXZ]\d{2}$/;
@@ -394,7 +396,7 @@ export function withNotes(trips: RoundTrip[], notes: Record<string, TripNote>): 
     const note = notes[t.id] ?? null;
     const stop = note?.stopPoints;
     const rMultiple = t.points !== null && stop !== undefined && stop > 0 ? t.points / stop : null;
-    return { ...t, note, rMultiple, mae: null, mfe: null };
+    return { ...t, note, rMultiple, mae: null, mfe: null, excursionTf: null };
   });
 }
 

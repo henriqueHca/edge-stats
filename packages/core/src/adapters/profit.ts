@@ -260,7 +260,7 @@ function* exportFiles(dir: string): Generator<string> {
 export const profitAdapter: Adapter = {
   id: "profit",
   title: "Profit (Nelogica) chart exports",
-  doc: "Imports intraday bars exported from Profit charts (B3 futures and stocks: WIN, WDO, BIT, …). Drop the exports in <dataDir>/imports/profit, or use `edgestats bars import`; contracts roll by daily volume into one series per root.",
+  doc: "Imports intraday bars exported from Profit charts (B3 futures and stocks: WIN, WDO, BIT, …), in 1 minute, 5 minutes or any other intraday size. Drop the exports in <dataDir>/imports/profit, or use `edgestats bars import`; contracts roll by daily volume into one series per root and bar size.",
   requiresEnv: [],
   rebuildOnSync: true,
   async *fetchBars(ctx: AdapterContext, req: FetchRequest): AsyncGenerator<BarRow[]> {
@@ -277,34 +277,30 @@ export const profitAdapter: Adapter = {
         continue;
       }
       if (p.root !== root) continue;
-      const tfMs = p.tfMinutes * 60_000;
-      const wantMs = tfMsOf(ctx.symbol.tf);
-      if (tfMs !== wantMs) {
-        ctx.log(
-          `profit: skipped ${file}: ${p.tfMinutes}-minute bars, ${ctx.symbol.symbol} is configured for ${ctx.symbol.tf}`,
-        );
-        continue;
-      }
       parsed.push(p);
     }
-    const series = continuousProfitSeries(parsed, root);
-    const batch: BarRow[] = [];
-    for (const { contract, bar } of series) {
-      if (req.sinceMs !== null && bar.ts <= req.sinceMs) continue;
-      if (bar.ts > req.untilMs) continue;
-      batch.push({ symbol: ctx.symbol.symbol, tf: ctx.symbol.tf, ...bar, contract });
-      if (batch.length >= 50_000) yield batch.splice(0, batch.length);
+    // Each bar size is its own series (tf=1m, tf=5m, …): a 5-minute export
+    // reaches further back, a 1-minute export is finer; the journal reads the
+    // finest one that covers a trade.
+    const sizes = [...new Set(parsed.map((p) => p.tfMinutes))].sort((a, b) => a - b);
+    for (const minutes of sizes) {
+      const tf = `${minutes}m`;
+      const series = continuousProfitSeries(
+        parsed.filter((p) => p.tfMinutes === minutes),
+        root,
+      );
+      const batch: BarRow[] = [];
+      for (const { contract, bar } of series) {
+        if (req.sinceMs !== null && bar.ts <= req.sinceMs) continue;
+        if (bar.ts > req.untilMs) continue;
+        batch.push({ symbol: ctx.symbol.symbol, tf, ...bar, contract });
+        if (batch.length >= 50_000) yield batch.splice(0, batch.length);
+      }
+      if (batch.length > 0) yield batch;
+      ctx.log(`profit: ${root} ${tf}: ${series.length} bars`);
     }
-    if (batch.length > 0) yield batch;
-    ctx.log(`profit: ${parsed.length} export(s) for ${root}, ${series.length} bars`);
   },
 };
-
-function tfMsOf(tf: string): number {
-  const m = /^(\d+)(m|h)$/.exec(tf);
-  if (!m) return 60_000;
-  return Number(m[1]) * (m[2] === "h" ? 3_600_000 : 60_000);
-}
 
 export interface SavedProfitExport {
   /** The file name as given. */
